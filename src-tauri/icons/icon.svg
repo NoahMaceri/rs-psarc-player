@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="PSARC Player">
+  <!--
+    A frozen frame of the note highway: six colored strings, a chord
+    crossing the playhead at full brightness, dimmed history on the
+    left, subdued upcoming notes on the right. Reads as a stylized
+    fretboard at large sizes and as colored dots-on-bars at small ones.
+  -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1c1c24"/>
+      <stop offset="100%" stop-color="#08080a"/>
+    </linearGradient>
+    <linearGradient id="fadeLeft" x1="0%" x2="100%">
+      <stop offset="0%" stop-color="#08080a" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#08080a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fadeRight" x1="0%" x2="100%">
+      <stop offset="0%" stop-color="#08080a" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#08080a" stop-opacity="0.4"/>
+    </linearGradient>
+    <linearGradient id="playhead" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="22%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="78%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded-square base -->
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+
+  <!-- Six strings (low E at the bottom, high E at the top — same as the app) -->
+  <g stroke-linecap="round" stroke-width="3">
+    <line x1="28" y1="60"  x2="228" y2="60"  stroke="#9b59b6" stroke-opacity="0.55"/>
+    <line x1="28" y1="92"  x2="228" y2="92"  stroke="#3498db" stroke-opacity="0.55"/>
+    <line x1="28" y1="124" x2="228" y2="124" stroke="#27ae60" stroke-opacity="0.55"/>
+    <line x1="28" y1="156" x2="228" y2="156" stroke="#f1c40f" stroke-opacity="0.55"/>
+    <line x1="28" y1="188" x2="228" y2="188" stroke="#f39c12" stroke-opacity="0.55"/>
+    <line x1="28" y1="220" x2="228" y2="220" stroke="#e74c3c" stroke-opacity="0.55"/>
+  </g>
+
+  <!-- Just-played dots (faded), trailing behind the playhead -->
+  <g>
+    <circle cx="48" cy="124" r="11" fill="#27ae60" opacity="0.35"/>
+    <circle cx="48" cy="156" r="11" fill="#f1c40f" opacity="0.35"/>
+    <circle cx="68" cy="92"  r="9"  fill="#3498db" opacity="0.5"/>
+    <circle cx="68" cy="188" r="9"  fill="#f39c12" opacity="0.5"/>
+  </g>
+
+  <!-- Chord at the playhead — fully lit; the icon's focal moment -->
+  <g>
+    <circle cx="100" cy="92"  r="18" fill="#3498db" stroke="#ffffff" stroke-width="2"/>
+    <text   x="100" y="100" font-family="-apple-system, system-ui, 'Segoe UI', sans-serif"
+            font-size="22" font-weight="700" fill="#08080a" text-anchor="middle">5</text>
+
+    <circle cx="100" cy="124" r="18" fill="#27ae60" stroke="#ffffff" stroke-width="2"/>
+    <text   x="100" y="132" font-family="-apple-system, system-ui, 'Segoe UI', sans-serif"
+            font-size="22" font-weight="700" fill="#08080a" text-anchor="middle">5</text>
+
+    <circle cx="100" cy="156" r="18" fill="#f1c40f" stroke="#ffffff" stroke-width="2"/>
+    <text   x="100" y="164" font-family="-apple-system, system-ui, 'Segoe UI', sans-serif"
+            font-size="22" font-weight="700" fill="#08080a" text-anchor="middle">7</text>
+  </g>
+
+  <!-- Upcoming notes (slightly subdued) -->
+  <g>
+    <circle cx="148" cy="60"  r="14" fill="#9b59b6" opacity="0.85"/>
+    <circle cx="148" cy="220" r="14" fill="#e74c3c" opacity="0.85"/>
+    <circle cx="186" cy="92"  r="12" fill="#3498db" opacity="0.7"/>
+    <circle cx="186" cy="188" r="12" fill="#f39c12" opacity="0.7"/>
+    <circle cx="216" cy="124" r="10" fill="#27ae60" opacity="0.55"/>
+    <circle cx="216" cy="156" r="10" fill="#f1c40f" opacity="0.55"/>
+  </g>
+
+  <!-- Screen-space fades, mirroring the in-app dim ramp -->
+  <rect x="0"   y="40" width="92"  height="200" fill="url(#fadeLeft)"  pointer-events="none"/>
+  <rect x="120" y="40" width="136" height="200" fill="url(#fadeRight)" pointer-events="none"/>
+
+  <!-- Playhead -->
+  <line x1="100" y1="32" x2="100" y2="224" stroke="url(#playhead)" stroke-width="3"/>
+</svg>

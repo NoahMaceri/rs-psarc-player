@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -216,15 +216,22 @@ function App() {
   const [busy, setBusy] = useState<string | null>(null);
   const [result, setResult] = useState<ExtractResult | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [decodeLog, setDecodeLog] = useState<string>("");
   const [selectedSngIdx, setSelectedSngIdx] = useState(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  // Captures the library's scroll position when the user opens a song so we
+  // can drop them back at the same spot when they hit "← Library". Saved on
+  // open (synchronously, before the view swaps) and restored in a layout
+  // effect once the library is back in the DOM.
+  const libraryScrollRef = useRef(0);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   // Difficulty filter — null means "show full max-DD chart". Otherwise notes
   // are filtered to those whose stored DD level is <= this value.
   const [maxLevel, setMaxLevel] = useState<number | null>(null);
+  // Playback speed multiplier. Modern browsers preserve pitch automatically
+  // (preservesPitch defaults to true) so 0.5×–1.5× stays musical.
+  const [speed, setSpeed] = useState(1);
 
   // ---- Bootstrap: load settings, then auto-scan saved folder if present.
   useEffect(() => {
@@ -311,10 +318,10 @@ function App() {
 
   // ---- Player: load song
   async function openEntry(entry: LibraryEntry) {
+    libraryScrollRef.current = window.scrollY;
     setSelected(entry);
     setResult(null);
     setAudioUrl(null);
-    setDecodeLog("");
     setSelectedSngIdx(0);
     setCurrentTime(0);
     setDuration(0);
@@ -331,10 +338,9 @@ function App() {
         setBusy("Decoding audio…");
         try {
           const d = await invoke<DecodeResult>("decode_audio", { wemPath: wemAbs });
-          setDecodeLog(d.log);
           setAudioUrl(convertFileSrc(d.audio_path));
         } catch (e: any) {
-          setDecodeLog(typeof e === "string" ? e : e?.message ?? JSON.stringify(e));
+          setGlobalError(typeof e === "string" ? e : e?.message ?? JSON.stringify(e));
         }
       }
     } catch (e: any) {
@@ -349,24 +355,37 @@ function App() {
     setSelected(null);
     setResult(null);
     setAudioUrl(null);
-    setDecodeLog("");
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
   }
 
-  // Smooth transport: poll audio.currentTime via rAF rather than relying on
-  // 'timeupdate', which only fires every ~250ms. The note highway needs 60fps.
+  // Restore the saved library scroll position whenever we land back on the
+  // library view. useLayoutEffect runs after DOM mutations but before paint,
+  // so the user never sees a brief flash at the top of the list.
+  useLayoutEffect(() => {
+    if (selected === null) {
+      window.scrollTo(0, libraryScrollRef.current);
+    }
+  }, [selected]);
+
+  // The note highway reads audio.currentTime directly inside its own rAF loop
+  // (mutating SVG attributes via refs), so React doesn't need a 60Hz tick.
+  // We still want the time label and seek slider to advance smoothly, but at
+  // ~10Hz that's plenty — slider has no notes to align with.
   useEffect(() => {
     if (!playing) return;
-    let raf: number;
-    const tick = () => {
+    const id = window.setInterval(() => {
       if (audioRef.current) setCurrentTime(audioRef.current.currentTime);
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    }, 100);
+    return () => window.clearInterval(id);
   }, [playing]);
+
+  // Apply playback rate to the audio element. Re-runs when audioUrl changes
+  // so the speed sticks across arrangement / song switches.
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.playbackRate = speed;
+  }, [speed, audioUrl]);
 
   const sng = result?.parsed.sngs[selectedSngIdx];
   const rawNotes = sng?.info?.notes ?? [];
@@ -405,18 +424,11 @@ function App() {
     setCurrentTime(t);
   }
 
-  // Notes within the highway window
+  // The highway pre-renders the entire chart and scrolls via transform —
+  // it doesn't need a per-frame visibility filter. lookAhead is the time
+  // window from the playhead to the right edge of the highway.
   const lookAhead = 4;
-  const upcoming = useMemo(() => {
-    if (!allNotes.length) return [];
-    return allNotes.filter((n) => n.time >= currentTime - 0.2 && n.time <= currentTime + lookAhead);
-  }, [allNotes, currentTime]);
-
-  const upcomingBeats = useMemo(() => {
-    const beats = sng?.info?.beats;
-    if (!beats || !beats.length) return [];
-    return beats.filter((b) => b.time >= currentTime - 0.2 && b.time <= currentTime + lookAhead);
-  }, [sng, currentTime]);
+  const allBeats = sng?.info?.beats ?? [];
 
   const currentSection = useMemo(() => {
     if (!sng?.info?.sections) return null;
@@ -443,10 +455,9 @@ function App() {
         result={result}
         busy={busy}
         audioUrl={audioUrl}
-        decodeLog={decodeLog}
         sng={sng}
-        upcoming={upcoming}
-        upcomingBeats={upcomingBeats}
+        notes={allNotes}
+        beats={allBeats}
         currentTime={currentTime}
         duration={duration}
         playing={playing}
@@ -456,6 +467,8 @@ function App() {
         setSelectedSngIdx={setSelectedSngIdx}
         maxLevel={maxLevel}
         setMaxLevel={setMaxLevel}
+        speed={speed}
+        setSpeed={setSpeed}
         onBack={backToLibrary}
         onTogglePlay={togglePlay}
         onSeek={seekTo}
@@ -591,10 +604,9 @@ function PlayerView(props: {
   result: ExtractResult | null;
   busy: string | null;
   audioUrl: string | null;
-  decodeLog: string;
   sng: Sng | undefined;
-  upcoming: ParsedNote[];
-  upcomingBeats: ParsedBeat[];
+  notes: ParsedNote[];
+  beats: ParsedBeat[];
   currentTime: number;
   duration: number;
   playing: boolean;
@@ -604,6 +616,8 @@ function PlayerView(props: {
   setSelectedSngIdx: (i: number) => void;
   maxLevel: number | null;
   setMaxLevel: (n: number | null) => void;
+  speed: number;
+  setSpeed: (s: number) => void;
   onBack: () => void;
   onTogglePlay: () => void;
   onSeek: (t: number) => void;
@@ -618,10 +632,9 @@ function PlayerView(props: {
     result,
     busy,
     audioUrl,
-    decodeLog,
     sng,
-    upcoming,
-    upcomingBeats,
+    notes,
+    beats,
     currentTime,
     duration,
     playing,
@@ -631,6 +644,8 @@ function PlayerView(props: {
     setSelectedSngIdx,
     maxLevel,
     setMaxLevel,
+    speed,
+    setSpeed,
     onBack,
     onTogglePlay,
     onSeek,
@@ -671,9 +686,7 @@ function PlayerView(props: {
               )}
               {" · "}
               {sng.info.beatCount} beats · {sng.info.phraseCount} phrases ·{" "}
-              {upcoming.length > 0
-                ? `${sng.info.noteCount} notes (max DD: ${sng.info.maxDifficulty})`
-                : `${sng.info.noteCount} notes`}
+              {`${sng.info.noteCount} notes (max DD: ${sng.info.maxDifficulty})`}
               {currentSection && (
                 <span className="section-badge"> · {currentSection.name}</span>
               )}
@@ -757,6 +770,17 @@ function PlayerView(props: {
               className="seek"
             />
             <span className="time">{fmtDuration(totalLen)}</span>
+            <select
+              className="speed-select"
+              value={speed}
+              onChange={(e) => setSpeed(Number(e.target.value))}
+              disabled={!audioUrl}
+              title="Playback speed"
+            >
+              {[0.5, 0.75, 1, 1.25, 1.5].map((s) => (
+                <option key={s} value={s}>{s}×</option>
+              ))}
+            </select>
           </div>
 
           {sng?.info && maxAvailableLevel > 0 && (
@@ -783,21 +807,14 @@ function PlayerView(props: {
 
           {sng?.info && (
             <ResponsiveNoteHighway
-              upcoming={upcoming}
-              upcomingBeats={upcomingBeats}
-              currentTime={currentTime}
+              notes={notes}
+              beats={beats}
               lookAhead={lookAhead}
               chords={sng.info.chordTemplates}
               tuning={sng.info.tuning}
+              audioRef={audioRef}
               onSeek={onSeek}
             />
-          )}
-
-          {decodeLog && (
-            <details className="decoder-log">
-              <summary>Decoder log</summary>
-              <pre>{decodeLog}</pre>
-            </details>
           )}
         </>
       )}
@@ -806,12 +823,12 @@ function PlayerView(props: {
 }
 
 function ResponsiveNoteHighway(props: {
-  upcoming: ParsedNote[];
-  upcomingBeats: ParsedBeat[];
-  currentTime: number;
+  notes: ParsedNote[];
+  beats: ParsedBeat[];
   lookAhead: number;
   chords: ChordTemplate[];
   tuning: number[] | undefined;
+  audioRef: React.MutableRefObject<HTMLAudioElement | null>;
   onSeek: (t: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -832,633 +849,169 @@ function ResponsiveNoteHighway(props: {
 
   return (
     <div className="highway-container" ref={containerRef}>
-      <NoteHighway width={width} {...props} />
+      <CanvasNoteHighway width={width} {...props} />
     </div>
   );
 }
 
-/**
- * Tiny fretboard diagram showing the chord shape: strings vertical, frets
- * horizontal, dots with finger numbers at fingered positions, X / O above
- * the nut for muted / open strings.
- *
- * `frets` and `fingers` are 6-element arrays from the SNG ChordTemplate.
- *   frets[s]:  -1 = unplayed, 0 = open, N = pressed at fret N
- *   fingers[s]: -1 = unspecified, 1..4 = which finger
- *
- * For chords whose lowest fingered fret is >4 we shift the fretboard window
- * to start at that fret, with a small "5fr" annotation to the left.
- */
-function ChordDiagram({
-  x,
-  y,
-  width: w,
-  height: h,
-  tpl,
-  stringCount,
-  opacity,
-}: {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  tpl: ChordTemplate;
-  stringCount: number;
-  opacity: number;
-}) {
-  const frets = tpl.frets ?? [];
-  const fingers = tpl.fingers ?? [];
-  // Render only the strings the chart actually uses (4 for bass, 6 for guitar).
-  const N = Math.min(stringCount, 6);
-  const fretted: number[] = [];
-  for (let s = 0; s < N; s++) if (frets[s] > 0) fretted.push(frets[s]);
-  const minFret = fretted.length ? Math.min(...fretted) : 1;
-  const startFret = minFret > 4 ? minFret : 1;
-  const fretsToShow = 4;
+// ---------- Canvas2D drawing helpers ----------
+// All highway rendering is imperative: clear-the-canvas → walk the visible
+// slice of notes/beats → draw each glyph once. With Canvas2D backed by
+// Skia/GPU, this comfortably handles thousands of glyphs at 60fps and gives
+// us crisp text (no SVG sub-pixel re-rasterization) and pixel-perfect
+// motion. Off-screen notes are culled by a single time-window check.
 
-  const labelHeight = 12;
-  const headerHeight = 10;
-  const bodyTop = labelHeight + headerHeight;
-  const bodyHeight = h - bodyTop - 2;
-  const gap = w / (N - 1);
-  const fretSpacing = bodyHeight / fretsToShow;
+const HIGHWAY_FONT = 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif';
 
-  const stringX = (s: number) => s * gap;
-
-  return (
-    <g transform={`translate(${x}, ${y})`} opacity={opacity}>
-      {/* Chord name */}
-      {tpl.name && (
-        <text
-          x={w / 2}
-          y={9}
-          fontSize={11}
-          fontWeight={600}
-          textAnchor="middle"
-          fill="#fff"
-          pointerEvents="none"
-        >
-          {tpl.name}
-        </text>
-      )}
-
-      {/* X / O markers above the nut */}
-      {Array.from({ length: N }).map((_, s) => {
-        const f = frets[s];
-        if (f === undefined || f === -1) {
-          return (
-            <text
-              key={`x${s}`}
-              x={stringX(s)}
-              y={bodyTop - 1}
-              fontSize={9}
-              textAnchor="middle"
-              fill="#888"
-              pointerEvents="none"
-            >
-              ×
-            </text>
-          );
-        }
-        if (f === 0) {
-          return (
-            <circle
-              key={`o${s}`}
-              cx={stringX(s)}
-              cy={bodyTop - 4}
-              r={2.5}
-              fill="none"
-              stroke="#aaa"
-              strokeWidth={1}
-              pointerEvents="none"
-            />
-          );
-        }
-        return null;
-      })}
-
-      {/* Frets (horizontal lines). Top line is the nut — thicker when at fret 1. */}
-      {Array.from({ length: fretsToShow + 1 }).map((_, i) => {
-        const yLine = bodyTop + i * fretSpacing;
-        const isNut = i === 0 && startFret === 1;
-        return (
-          <line
-            key={`f${i}`}
-            x1={0}
-            x2={(N - 1) * gap}
-            y1={yLine}
-            y2={yLine}
-            stroke="#888"
-            strokeWidth={isNut ? 2 : 0.6}
-            pointerEvents="none"
-          />
-        );
-      })}
-
-      {/* Strings (vertical lines) */}
-      {Array.from({ length: N }).map((_, s) => (
-        <line
-          key={`s${s}`}
-          x1={stringX(s)}
-          x2={stringX(s)}
-          y1={bodyTop}
-          y2={bodyTop + fretsToShow * fretSpacing}
-          stroke="#888"
-          strokeWidth={0.6}
-          pointerEvents="none"
-        />
-      ))}
-
-      {/* Starting fret indicator (e.g. "5fr") when not at the nut */}
-      {startFret > 1 && (
-        <text
-          x={-4}
-          y={bodyTop + fretSpacing / 2 + 3}
-          fontSize={8}
-          textAnchor="end"
-          fill="#aaa"
-          pointerEvents="none"
-        >
-          {startFret}fr
-        </text>
-      )}
-
-      {/* Dots at fingered positions */}
-      {Array.from({ length: N }).map((_, s) => {
-        const f = frets[s];
-        if (f == null || f <= 0) return null;
-        const fretIdx = f - startFret;
-        if (fretIdx < 0 || fretIdx >= fretsToShow) return null;
-        const cx = stringX(s);
-        const cy = bodyTop + fretIdx * fretSpacing + fretSpacing / 2;
-        const finger = fingers[s];
-        return (
-          <g key={`d${s}`} pointerEvents="none">
-            <circle cx={cx} cy={cy} r={4.5} fill="#fff" />
-            {finger >= 1 && finger <= 4 && (
-              <text
-                x={cx}
-                y={cy + 3}
-                fontSize={7}
-                textAnchor="middle"
-                fill="#000"
-                fontWeight={700}
-              >
-                {finger}
-              </text>
-            )}
-          </g>
-        );
-      })}
-    </g>
-  );
-}
-
-function NoteHighway({
-  upcoming,
-  upcomingBeats,
-  currentTime,
-  lookAhead,
-  chords,
-  width,
-  tuning,
-  onSeek,
-}: {
-  upcoming: ParsedNote[];
-  upcomingBeats: ParsedBeat[];
-  currentTime: number;
-  lookAhead: number;
-  chords: ChordTemplate[];
-  width: number;
-  tuning: number[] | undefined;
-  onSeek: (t: number) => void;
-}) {
-  // Layout: y=0..70 is the "chord diagrams" band, y=20 has measure numbers,
-  // y=80..stringBottom holds the strings, last 26px at the bottom hold the
-  // legend.
-  const height = 400;
-  const padding = 56;
-  const xRangeEnd = width - 30;
-  const stringTop = 80;
-  const legendBottom = 26;
-  // Bass charts have 4 strings; standard guitar 6. The dynamic count keeps
-  // bass tabs from rendering 2 unused string lines on top.
-  const stringCount = stringCountForTuning(tuning);
-  const stringGap = (height - stringTop - legendBottom) / (stringCount + 1);
-
-  function xForTime(t: number) {
-    const ratio = (t - currentTime) / lookAhead;
-    return padding + ratio * (xRangeEnd - padding);
-  }
-  function timeForX(px: number) {
-    const ratio = (px - padding) / (xRangeEnd - padding);
-    return currentTime + ratio * lookAhead;
-  }
-
-  // Opacity ramp keyed off distance from the playhead. Notes are slightly
-  // subdued while upcoming, brighten ("light up") as they cross the playhead,
-  // and fade out once they've passed. The transitions are smooth — currentTime
-  // updates per-frame via rAF so each note's x changes continuously.
-  function opacityForX(x: number): number {
-    const dx = x - padding; // > 0 = upcoming, < 0 = passed
-    if (dx > 16) return 0.65; // upcoming — slightly darker
-    if (dx > 0) return 0.65 + 0.35 * (1 - dx / 16); // ramp up to 1.0 as it approaches
-    if (dx > -10) return 1; // crossing the playhead — fully lit
-    if (dx > -40) return 1 - 0.7 * ((-dx - 10) / 30); // fade 1.0 → 0.3
-    return 0.3;
-  }
-
-  // String index in SNG: 0 = low E (thickest). We render low E at the bottom.
-  function yForString(s: number) {
-    const flipped = stringCount - 1 - s;
-    return stringTop + (flipped + 1) * stringGap;
-  }
-  const stringAreaTop = stringTop + stringGap;
-  const stringAreaBottom = stringTop + stringCount * stringGap;
-
-  // Pre-compute chord diagrams along the top band. Greedily skip diagrams
-  // that would overlap the previous one to keep the row readable.
-  const diagramWidth = 50;
-  const diagramHeight = 56;
-  const chordDiagrams: React.ReactNode[] = [];
-  let lastDiagramRight = -1000;
-  for (let i = 0; i < upcoming.length; i++) {
-    const n = upcoming[i];
-    if (n.chordId < 0) continue;
-    const tpl = chords[n.chordId];
-    if (!tpl) continue;
-    const cx = xForTime(n.time);
-    const left = cx - diagramWidth / 2;
-    if (left < lastDiagramRight + 6) continue;
-    if (cx < padding - 20 || cx > width + 10) continue;
-    chordDiagrams.push(
-      <ChordDiagram
-        key={`cd${i}`}
-        x={left}
-        y={6}
-        width={diagramWidth}
-        height={diagramHeight}
-        tpl={tpl}
-        stringCount={stringCount}
-        opacity={opacityForX(cx)}
-      />,
-    );
-    lastDiagramRight = left + diagramWidth;
-  }
-
-  // Click anywhere on the highway to seek to that time.
-  function onSvgClick(e: React.MouseEvent<SVGSVGElement>) {
-    const rect = e.currentTarget.getBoundingClientRect();
-    // Account for the SVG being scaled up by CSS (width: 100%).
-    const cssToInternal = width / rect.width;
-    const px = (e.clientX - rect.left) * cssToInternal;
-    const t = timeForX(px);
-    if (t >= 0) onSeek(t);
-  }
-
-  return (
-    <svg
-      width={width}
-      height={height}
-      onClick={onSvgClick}
-      style={{ background: "#111", borderRadius: 8, display: "block", cursor: "pointer" }}
-    >
-      {/* Chord diagram strip across the top */}
-      {chordDiagrams}
-
-      {/* Beat lines: light vertical lines at every beat, brighter at downbeats.
-          Drawn behind everything in the string area. */}
-      {upcomingBeats.map((b, i) => {
-        const x = xForTime(b.time);
-        if (x < 0 || x > width) return null;
-        const isDownbeat = b.measure >= 0 && b.beat === 0;
-        return (
-          <line
-            key={`beat${i}`}
-            x1={x}
-            x2={x}
-            y1={stringAreaTop - 4}
-            y2={stringAreaBottom + 4}
-            stroke={isDownbeat ? "#555" : "#262626"}
-            strokeWidth={isDownbeat ? 1.4 : 1}
-            strokeDasharray={isDownbeat ? undefined : "2 3"}
-            pointerEvents="none"
-          />
-        );
-      })}
-      {/* Measure numbers on downbeats — placed above the string area */}
-      {upcomingBeats
-        .filter((b) => b.measure >= 0 && b.beat === 0)
-        .map((b, i) => {
-          const x = xForTime(b.time);
-          if (x < padding - 10 || x > width - 10) return null;
-          return (
-            <text
-              key={`m${i}`}
-              x={x + 3}
-              y={stringAreaTop - 8}
-              fontSize={9}
-              fill="#777"
-              pointerEvents="none"
-            >
-              {b.measure + 1}
-            </text>
-          );
-        })}
-      {/* String lines */}
-      {Array.from({ length: stringCount }).map((_, i) => (
-        <line
-          key={i}
-          x1={0}
-          x2={width}
-          y1={yForString(i)}
-          y2={yForString(i)}
-          stroke={STRING_COLORS[i]}
-          strokeOpacity={0.3}
-          strokeWidth={1}
-        />
-      ))}
-
-      {/* String labels — show the actual open-string note for the current
-          tuning (so Drop D shows D on the low string, Eb shows Eb, etc.) */}
-      {Array.from({ length: stringCount }).map((_, i) => (
-        <text
-          key={`l${i}`}
-          x={8}
-          y={yForString(i) + 4}
-          fontSize={12}
-          fill={STRING_COLORS[i]}
-          fontWeight="bold"
-        >
-          {noteForString(i, tuning)}
-        </text>
-      ))}
-
-      {/* Play head */}
-      <line
-        x1={padding}
-        x2={padding}
-        y1={stringAreaTop - 12}
-        y2={stringAreaBottom + 12}
-        stroke="#fff"
-        strokeOpacity={0.7}
-        strokeWidth={2}
-        pointerEvents="none"
-      />
-
-      {/* Notes (chord notes are expanded to all strings of the chord template) */}
-      {upcoming.flatMap((n, idx) => {
-        const x = xForTime(n.time);
-        const xEnd = xForTime(n.time + n.sustain);
-        const opacity = opacityForX(x);
-        const tpl = n.chordId >= 0 ? chords[n.chordId] : undefined;
-
-        // Single (non-chord) note: render as before.
-        if (!tpl) {
-          return [
-            <NoteGlyph
-              key={`n${idx}`}
-              n={n}
-              x={x}
-              xEnd={xEnd}
-              y={yForString(n.string)}
-              opacity={opacity}
-              chordLabel={null}
-              fretOverride={null}
-            />,
-          ];
-        }
-
-        // Chord: render one circle per string in the chord template that has
-        // a fret >= 0. The chord name only renders above the topmost string.
-        const stringsInChord: number[] = [];
-        for (let s = 0; s < 6; s++) {
-          if (tpl.frets[s] >= 0) stringsInChord.push(s);
-        }
-        if (stringsInChord.length === 0) {
-          return [
-            <NoteGlyph
-              key={`n${idx}`}
-              n={n}
-              x={x}
-              xEnd={xEnd}
-              y={yForString(n.string)}
-              opacity={opacity}
-              chordLabel={tpl.name || null}
-              fretOverride={null}
-            />,
-          ];
-        }
-        // Topmost string = highest s value (rendered at the top of the highway).
-        const topString = Math.max(...stringsInChord);
-        return stringsInChord.map((s) => (
-          <NoteGlyph
-            key={`n${idx}-${s}`}
-            n={n}
-            x={x}
-            xEnd={xEnd}
-            y={yForString(s)}
-            opacity={opacity}
-            chordLabel={s === topString ? tpl.name || "" : null}
-            fretOverride={{ string: s, fret: tpl.frets[s] }}
-          />
-        ));
-      })}
-
-      {/* Legend */}
-      <g transform={`translate(${padding}, ${height - 8})`} fontSize={10} fill="#777" pointerEvents="none">
-        <text x={0} y={0}>h hammer-on</text>
-        <text x={86} y={0}>p pull-off</text>
-        <text x={158} y={0}>T tap</text>
-        <text x={196} y={0}>→ slide</text>
-        <text x={246} y={0}>b bend</text>
-        <text x={296} y={0}>◇ harmonic</text>
-        <text x={368} y={0} fill="#999">~~ vibrato</text>
-        <text x={432} y={0} fill="#999">┄ palm mute</text>
-        <text x={510} y={0} fill="#999">X mute</text>
-      </g>
-    </svg>
-  );
-}
-
-/**
- * Renders a single note with all of its technique decorations:
- *   - sustain bar (solid / dashed for palm-mute / sinusoid for vibrato /
- *     zig-zag for tremolo)
- *   - shape: circle by default, diamond for harmonic / pinch harmonic
- *   - mute → "X" instead of fret number
- *   - HO/PO/Tap/Slap/Pop label above note
- *   - chord name above note (when chord)
- *   - slide → arrow + target fret
- *   - bend → "b½" / "b1" / "b1½" annotation
- *   - accent → thick white border
- */
-function NoteGlyph({
-  n,
-  x,
-  xEnd,
-  y,
-  opacity,
-  chordLabel,
-  fretOverride,
-}: {
-  n: ParsedNote;
-  x: number;
-  xEnd: number;
-  y: number;
-  // 0..1 — the parent computes this from the note's distance to the playhead
-  // so notes brighten as they cross and fade after passing.
-  opacity: number;
-  // When this glyph is part of a chord expansion, the parent passes the
-  // resolved label here (null = don't render a top label, "" = chord but
-  // not the topmost string).
-  chordLabel: string | null;
-  // For chord expansion the parent overrides which string/fret this glyph
-  // renders so the original record's `string`/`fret` are ignored.
-  fretOverride: { string: number; fret: number } | null;
-}) {
+function drawNote(
+  ctx: CanvasRenderingContext2D,
+  n: ParsedNote,
+  x: number,
+  xEnd: number,
+  y: number,
+  isChord: boolean,
+  chordLabel: string | null,
+  fretOverride: { string: number; fret: number } | null,
+) {
   const renderString = fretOverride ? fretOverride.string : n.string;
   const renderFret = fretOverride ? fretOverride.fret : n.fret;
-  if (renderString < 0 || renderString > 5) return null;
+  if (renderString < 0 || renderString > 5) return;
   const color = STRING_COLORS[renderString];
   const f = n.flags;
-  const isChord = n.chordId >= 0;
   const sustainW = n.sustain > 0 ? Math.max(0, xEnd - x) : 0;
   const muted = f.fretHandMute || f.mute;
-
-  // ----- sustain bar styling (mutually exclusive based on flag priority) -----
-  let sustainEl: React.ReactNode = null;
-  if (sustainW > 1) {
-    if (f.tremolo) {
-      const segs = Math.max(2, Math.floor(sustainW / 8));
-      const dx = sustainW / segs;
-      const segments = Array.from(
-        { length: segs },
-        (_, i) => `L ${x + (i + 1) * dx} ${y + (i % 2 === 0 ? -4 : 4)}`,
-      ).join(" ");
-      sustainEl = (
-        <path
-          d={`M ${x} ${y} ${segments}`}
-          stroke={color}
-          strokeWidth={2}
-          fill="none"
-          opacity={0.75}
-        />
-      );
-    } else if (f.vibrato) {
-      const samples = Math.max(8, Math.floor(sustainW / 4));
-      const pts: string[] = [];
-      for (let i = 0; i <= samples; i++) {
-        const tx = x + (i / samples) * sustainW;
-        const ty = y + Math.sin((i / samples) * Math.PI * 6) * 3.5;
-        pts.push(`${i === 0 ? "M" : "L"} ${tx} ${ty}`);
-      }
-      sustainEl = (
-        <path d={pts.join(" ")} stroke={color} strokeWidth={2.5} fill="none" opacity={0.8} />
-      );
-    } else if (f.palmMute) {
-      sustainEl = (
-        <rect
-          x={x}
-          y={y - 3}
-          width={sustainW}
-          height={6}
-          fill="none"
-          stroke={color}
-          strokeWidth={2}
-          strokeDasharray="4 3"
-          opacity={0.7}
-          rx={2}
-        />
-      );
-    } else {
-      sustainEl = (
-        <rect
-          x={x}
-          y={y - 5}
-          width={sustainW}
-          height={10}
-          fill={color}
-          opacity={muted ? 0.2 : 0.4}
-          rx={2}
-        />
-      );
-    }
-  }
-
-  // ----- slide overlay (replaces the solid sustain when slide flag set) -----
-  let slideEl: React.ReactNode = null;
   const slideTarget =
     f.slide && n.slideTo != null
       ? n.slideTo
       : f.slideUnpitch && n.slideUnpitchTo != null
       ? n.slideUnpitchTo
       : null;
+
+  // ----- sustain styling (priority: tremolo > vibrato > palmMute > solid) -----
+  if (sustainW > 1) {
+    if (f.tremolo) {
+      ctx.save();
+      ctx.globalAlpha *= 0.75;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      const segs = Math.max(2, Math.floor(sustainW / 8));
+      const dx = sustainW / segs;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      for (let i = 0; i < segs; i++) {
+        ctx.lineTo(x + (i + 1) * dx, y + (i % 2 === 0 ? -4 : 4));
+      }
+      ctx.stroke();
+      ctx.restore();
+    } else if (f.vibrato) {
+      ctx.save();
+      ctx.globalAlpha *= 0.8;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.5;
+      const samples = Math.max(8, Math.floor(sustainW / 4));
+      ctx.beginPath();
+      for (let i = 0; i <= samples; i++) {
+        const tx = x + (i / samples) * sustainW;
+        const ty = y + Math.sin((i / samples) * Math.PI * 6) * 3.5;
+        if (i === 0) ctx.moveTo(tx, ty);
+        else ctx.lineTo(tx, ty);
+      }
+      ctx.stroke();
+      ctx.restore();
+    } else if (f.palmMute) {
+      ctx.save();
+      ctx.globalAlpha *= 0.7;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(x, y - 3, sustainW, 6);
+      ctx.restore();
+    } else if (slideTarget == null) {
+      // Solid bar — but suppress if a slide arrow will be drawn (so they
+      // don't stack on top of each other).
+      ctx.save();
+      ctx.globalAlpha *= muted ? 0.2 : 0.4;
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y - 5, sustainW, 10);
+      ctx.restore();
+    }
+  }
+
+  // ----- slide arrow (replaces the solid sustain bar when active) -----
   if (slideTarget != null) {
     const endX = sustainW > 8 ? x + sustainW : x + 32;
-    slideEl = (
-      <g>
-        <line
-          x1={x + 12}
-          y1={y}
-          x2={endX - 6}
-          y2={y}
-          stroke={color}
-          strokeWidth={2}
-          strokeDasharray={f.slideUnpitch ? "3 2" : undefined}
-          opacity={0.95}
-        />
-        <polygon
-          points={`${endX},${y} ${endX - 7},${y - 4} ${endX - 7},${y + 4}`}
-          fill={color}
-          opacity={0.95}
-        />
-        <text x={endX + 4} y={y + 4} fontSize={10} fill={color} fontWeight="bold">
-          {slideTarget}
-        </text>
-      </g>
-    );
-    // If a slide arrow is drawn, suppress the plain solid-bar sustain so they
-    // don't stack on top of each other. Wave/zigzag styles still take priority.
-    if (!f.tremolo && !f.vibrato && !f.palmMute) sustainEl = null;
+    ctx.save();
+    ctx.globalAlpha *= 0.95;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 2;
+    if (f.slideUnpitch) ctx.setLineDash([3, 2]);
+    ctx.beginPath();
+    ctx.moveTo(x + 12, y);
+    ctx.lineTo(endX - 6, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(endX, y);
+    ctx.lineTo(endX - 7, y - 4);
+    ctx.lineTo(endX - 7, y + 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.font = `bold 10px ${HIGHWAY_FONT}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(`${slideTarget}`, endX + 4, y + 4);
+    ctx.restore();
   }
 
   // ----- note shape -----
   const isHarmonic = f.harmonic || f.pinchHarmonic;
   const r = isChord ? 13 : 11;
-  let shapeEl: React.ReactNode;
   if (isHarmonic) {
-    shapeEl = (
-      <rect
-        x={x - r}
-        y={y - r}
-        width={r * 2}
-        height={r * 2}
-        fill={f.pinchHarmonic ? "#fff" : color}
-        stroke={color}
-        strokeWidth={f.pinchHarmonic ? 2 : 1.5}
-        transform={`rotate(45 ${x} ${y})`}
-      />
-    );
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = f.pinchHarmonic ? "#fff" : color;
+    ctx.fillRect(-r, -r, r * 2, r * 2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = f.pinchHarmonic ? 2 : 1.5;
+    ctx.strokeRect(-r, -r, r * 2, r * 2);
+    ctx.restore();
   } else {
-    shapeEl = (
-      <circle
-        cx={x}
-        cy={y}
-        r={r}
-        fill={muted ? "#222" : color}
-        stroke={f.accent ? "#fff" : isChord ? "#fff" : muted ? color : "none"}
-        strokeWidth={f.accent ? 2.5 : isChord ? 1.5 : muted ? 1.5 : 0}
-      />
-    );
+    ctx.fillStyle = muted ? "#222" : color;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    if (f.accent) {
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    } else if (isChord) {
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    } else if (muted) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
   }
 
-  // ----- fret label (X for mute, otherwise fret number) -----
+  // ----- fret numeral with white halo for legibility on saturated colors -----
   const fretText = muted ? "X" : String(renderFret);
+  ctx.font = `800 14px ${HIGHWAY_FONT}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  if (!muted) {
+    ctx.strokeStyle = "rgba(255,255,255,0.7)";
+    ctx.lineWidth = 1.4;
+    ctx.lineJoin = "round";
+    ctx.strokeText(fretText, x, y + 1);
+  }
+  ctx.fillStyle = muted ? "#ddd" : "#000";
+  ctx.fillText(fretText, x, y + 1);
 
-  // ----- top label (priority: technique > chord name) -----
-  // For chord glyphs, only the topmost string passes a non-empty chordLabel —
-  // the rest pass "" so we skip rendering the chord name on every string.
+  // ----- top label (technique > chord name) -----
   let topLabel: { text: string; color: string } | null = null;
   if (f.hammerOn) topLabel = { text: "h", color: "#7df" };
   else if (f.pullOff) topLabel = { text: "p", color: "#7df" };
@@ -1466,49 +1019,412 @@ function NoteGlyph({
   else if (f.slap) topLabel = { text: "S", color: "#fea" };
   else if (f.pluck) topLabel = { text: "P", color: "#fea" };
   else if (chordLabel) topLabel = { text: chordLabel, color: "#fff" };
+  if (topLabel) {
+    ctx.save();
+    ctx.globalAlpha *= 0.95;
+    ctx.font = `600 11px ${HIGHWAY_FONT}`;
+    ctx.fillStyle = topLabel.color;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(topLabel.text, x, y - 16);
+    ctx.restore();
+  }
 
   // ----- bend amount -----
-  let bendStr: string | null = null;
   if (f.bend && n.bend > 0) {
     const v = n.bend;
-    bendStr =
+    const bendStr =
       v === 0.5 ? "b½" : v === 1 ? "b1" : v === 1.5 ? "b1½" : v === 2 ? "b2" : `b${v.toFixed(1)}`;
+    ctx.font = `700 10px ${HIGHWAY_FONT}`;
+    ctx.fillStyle = "#fc8";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(bendStr, x + 14, y - 8);
+  }
+}
+
+function drawChordDiagram(
+  ctx: CanvasRenderingContext2D,
+  ox: number,
+  oy: number,
+  w: number,
+  h: number,
+  tpl: ChordTemplate,
+  stringCount: number,
+) {
+  const frets = tpl.frets ?? [];
+  const fingers = tpl.fingers ?? [];
+  const N = Math.min(stringCount, 6);
+  const fretted: number[] = [];
+  for (let s = 0; s < N; s++) if (frets[s] > 0) fretted.push(frets[s]);
+  const minFret = fretted.length ? Math.min(...fretted) : 1;
+  const startFret = minFret > 4 ? minFret : 1;
+  const fretsToShow = 4;
+  const labelHeight = 12;
+  const headerHeight = 10;
+  const bodyTop = labelHeight + headerHeight;
+  const bodyHeight = h - bodyTop - 2;
+  const gap = w / (N - 1);
+  const fretSpacing = bodyHeight / fretsToShow;
+
+  ctx.save();
+  ctx.translate(ox, oy);
+
+  if (tpl.name) {
+    ctx.font = `600 11px ${HIGHWAY_FONT}`;
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(tpl.name, w / 2, 9);
+  }
+
+  // X / O markers above the nut
+  for (let s = 0; s < N; s++) {
+    const f = frets[s];
+    if (f === undefined || f === -1) {
+      ctx.font = `9px ${HIGHWAY_FONT}`;
+      ctx.fillStyle = "#888";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "alphabetic";
+      ctx.fillText("×", s * gap, bodyTop - 1);
+    } else if (f === 0) {
+      ctx.strokeStyle = "#aaa";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(s * gap, bodyTop - 4, 2.5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // Frets (horizontal). Top is the nut — heavier when at fret 1.
+  for (let i = 0; i <= fretsToShow; i++) {
+    const yLine = bodyTop + i * fretSpacing;
+    const isNut = i === 0 && startFret === 1;
+    ctx.strokeStyle = "#888";
+    ctx.lineWidth = isNut ? 2 : 0.6;
+    ctx.beginPath();
+    ctx.moveTo(0, yLine);
+    ctx.lineTo((N - 1) * gap, yLine);
+    ctx.stroke();
+  }
+
+  // Strings (vertical)
+  ctx.strokeStyle = "#888";
+  ctx.lineWidth = 0.6;
+  for (let s = 0; s < N; s++) {
+    ctx.beginPath();
+    ctx.moveTo(s * gap, bodyTop);
+    ctx.lineTo(s * gap, bodyTop + fretsToShow * fretSpacing);
+    ctx.stroke();
+  }
+
+  if (startFret > 1) {
+    ctx.font = `8px ${HIGHWAY_FONT}`;
+    ctx.fillStyle = "#aaa";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(`${startFret}fr`, -4, bodyTop + fretSpacing / 2 + 3);
+  }
+
+  // Fingered dots
+  for (let s = 0; s < N; s++) {
+    const f = frets[s];
+    if (f == null || f <= 0) continue;
+    const fretIdx = f - startFret;
+    if (fretIdx < 0 || fretIdx >= fretsToShow) continue;
+    const cx = s * gap;
+    const cy = bodyTop + fretIdx * fretSpacing + fretSpacing / 2;
+    const finger = fingers[s];
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    if (finger >= 1 && finger <= 4) {
+      ctx.font = `700 7px ${HIGHWAY_FONT}`;
+      ctx.fillStyle = "#000";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "alphabetic";
+      ctx.fillText(`${finger}`, cx, cy + 3);
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Canvas-based note highway. Draws the entire visible window each frame to
+ * a hardware-accelerated 2D canvas. Notes outside the time window are
+ * skipped (off-screen culling). The render cost scales with how many
+ * notes are *visible*, not how many exist in the chart.
+ */
+function CanvasNoteHighway({
+  notes,
+  beats,
+  lookAhead,
+  chords,
+  width,
+  tuning,
+  audioRef,
+  onSeek,
+}: {
+  notes: ParsedNote[];
+  beats: ParsedBeat[];
+  lookAhead: number;
+  chords: ChordTemplate[];
+  width: number;
+  tuning: number[] | undefined;
+  audioRef: React.MutableRefObject<HTMLAudioElement | null>;
+  onSeek: (t: number) => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const height = 400;
+  const playheadX = Math.max(80, Math.min(Math.floor(width / 4), width - 120));
+  const xRangeEnd = width - 30;
+  const stringTop = 80;
+  const legendBottom = 26;
+  const stringCount = stringCountForTuning(tuning);
+  const stringGap = (height - stringTop - legendBottom) / (stringCount + 1);
+  const pxPerSec = (xRangeEnd - playheadX) / lookAhead;
+  const stringAreaTop = stringTop + stringGap;
+  const stringAreaBottom = stringTop + stringCount * stringGap;
+  // How much *time* fits in the passed-notes strip, used for the time-window
+  // cull (notes earlier than t-leftWindow can never be on-screen).
+  const leftWindow = playheadX / pxPerSec;
+
+  // Stable ref for click-to-seek — avoids re-binding the click handler on
+  // each width change.
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const playheadXRef = useRef(playheadX);
+  playheadXRef.current = playheadX;
+
+  function yForString(s: number) {
+    const flipped = stringCount - 1 - s;
+    return stringTop + (flipped + 1) * stringGap;
+  }
+
+  // Drawing loop: full setup + rAF, restarted whenever data or layout
+  // changes. Setup is cheap (canvas resize + transform).
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    // Pre-build the gradient fills (independent of audio time).
+    const fadeLeftGrad = ctx.createLinearGradient(0, 0, playheadX - 4, 0);
+    fadeLeftGrad.addColorStop(0, "rgba(17,17,17,0.85)");
+    fadeLeftGrad.addColorStop(0.5, "rgba(17,17,17,0.75)");
+    fadeLeftGrad.addColorStop(0.85, "rgba(17,17,17,0.55)");
+    fadeLeftGrad.addColorStop(1, "rgba(17,17,17,0)");
+    const fadeRightGrad = ctx.createLinearGradient(playheadX + 4, 0, width - 4, 0);
+    fadeRightGrad.addColorStop(0, "rgba(17,17,17,0)");
+    fadeRightGrad.addColorStop(1, "rgba(17,17,17,0.45)");
+
+    let raf = 0;
+    const draw = () => {
+      const t = audioRef.current?.currentTime ?? 0;
+
+      // Clear background
+      ctx.fillStyle = "#111";
+      ctx.fillRect(0, 0, width, height);
+
+      // Visible time range with a small buffer for sustains crossing the edge
+      const tMin = t - leftWindow - 0.5;
+      const tMax = t + lookAhead + 0.5;
+
+      // Time → integer screen pixel (rounding kills sub-pixel text blur)
+      const xForTime = (time: number) =>
+        Math.round(playheadX + (time - t) * pxPerSec);
+
+      // ----- Chord diagram band (greedy non-overlap, visible window only) -----
+      const diagramWidth = 50;
+      const diagramHeight = 56;
+      let lastRight = -Infinity;
+      for (let i = 0; i < notes.length; i++) {
+        const n = notes[i];
+        if (n.time > tMax) break;
+        if (n.time < tMin || n.chordId < 0) continue;
+        const tpl = chords[n.chordId];
+        if (!tpl) continue;
+        const cx = xForTime(n.time);
+        const left = cx - diagramWidth / 2;
+        if (left < lastRight + 6) continue;
+        drawChordDiagram(ctx, left, 6, diagramWidth, diagramHeight, tpl, stringCount);
+        lastRight = left + diagramWidth;
+      }
+
+      // ----- Beat lines + measure numbers -----
+      for (let i = 0; i < beats.length; i++) {
+        const b = beats[i];
+        if (b.time > tMax) break;
+        if (b.time < tMin) continue;
+        const x = xForTime(b.time);
+        const isDownbeat = b.measure >= 0 && b.beat === 0;
+        ctx.strokeStyle = isDownbeat ? "#555" : "#262626";
+        ctx.lineWidth = isDownbeat ? 1.4 : 1;
+        if (!isDownbeat) ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x, stringAreaTop - 4);
+        ctx.lineTo(x, stringAreaBottom + 4);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (isDownbeat) {
+          ctx.font = `9px ${HIGHWAY_FONT}`;
+          ctx.fillStyle = "#777";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.fillText(`${b.measure + 1}`, x + 3, stringAreaTop - 8);
+        }
+      }
+
+      // ----- Notes (chord-expanded) -----
+      for (let i = 0; i < notes.length; i++) {
+        const n = notes[i];
+        if (n.time > tMax) break;
+        if (n.time + n.sustain < tMin) continue;
+        const x = xForTime(n.time);
+        const xEnd = xForTime(n.time + n.sustain);
+        const tpl = n.chordId >= 0 ? chords[n.chordId] : undefined;
+
+        if (!tpl) {
+          drawNote(ctx, n, x, xEnd, yForString(n.string), false, null, null);
+          continue;
+        }
+        const stringsInChord: number[] = [];
+        for (let s = 0; s < 6; s++) if (tpl.frets[s] >= 0) stringsInChord.push(s);
+        if (stringsInChord.length === 0) {
+          drawNote(ctx, n, x, xEnd, yForString(n.string), true, tpl.name || null, null);
+          continue;
+        }
+        const topString = Math.max(...stringsInChord);
+        for (const s of stringsInChord) {
+          const label = s === topString ? tpl.name || "" : null;
+          drawNote(
+            ctx,
+            n,
+            x,
+            xEnd,
+            yForString(s),
+            true,
+            label,
+            { string: s, fret: tpl.frets[s] },
+          );
+        }
+      }
+
+      // ----- String lines (drawn over moving content, before fades) -----
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+      for (let i = 0; i < stringCount; i++) {
+        const sy = yForString(i);
+        ctx.strokeStyle = STRING_COLORS[i] + "4d";
+        ctx.beginPath();
+        ctx.moveTo(0, sy);
+        ctx.lineTo(width, sy);
+        ctx.stroke();
+      }
+
+      // ----- Dim / light-up gradients in screen space -----
+      ctx.fillStyle = fadeLeftGrad;
+      ctx.fillRect(0, 0, playheadX - 4, stringAreaBottom + 8);
+      ctx.fillStyle = fadeRightGrad;
+      ctx.fillRect(
+        playheadX + 4,
+        0,
+        Math.max(0, width - playheadX - 4),
+        stringAreaBottom + 8,
+      );
+
+      // ----- String labels (over fades so they stay readable) -----
+      ctx.font = `bold 12px ${HIGHWAY_FONT}`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      for (let i = 0; i < stringCount; i++) {
+        ctx.fillStyle = STRING_COLORS[i];
+        ctx.fillText(noteForString(i, tuning), 8, yForString(i) + 4);
+      }
+
+      // ----- Playhead -----
+      ctx.strokeStyle = "rgba(255,255,255,0.85)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(playheadX, stringAreaTop - 12);
+      ctx.lineTo(playheadX, stringAreaBottom + 12);
+      ctx.stroke();
+
+      // ----- Legend -----
+      ctx.font = `10px ${HIGHWAY_FONT}`;
+      ctx.fillStyle = "#777";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      const legendY = height - 8;
+      const lx = 28;
+      ctx.fillText("h hammer-on", lx + 0, legendY);
+      ctx.fillText("p pull-off", lx + 86, legendY);
+      ctx.fillText("T tap", lx + 158, legendY);
+      ctx.fillText("→ slide", lx + 196, legendY);
+      ctx.fillText("b bend", lx + 246, legendY);
+      ctx.fillText("◇ harmonic", lx + 296, legendY);
+      ctx.fillStyle = "#999";
+      ctx.fillText("~~ vibrato", lx + 368, legendY);
+      ctx.fillText("┄ palm mute", lx + 432, legendY);
+      ctx.fillText("X mute", lx + 510, legendY);
+
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+    // yForString closes over stringCount + stringGap; both already in deps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    notes,
+    beats,
+    chords,
+    width,
+    height,
+    tuning,
+    lookAhead,
+    audioRef,
+    playheadX,
+    pxPerSec,
+    stringCount,
+    stringGap,
+    stringAreaTop,
+    stringAreaBottom,
+    leftWindow,
+  ]);
+
+  function onClick(e: React.MouseEvent<HTMLCanvasElement>) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cssToInternal = width / rect.width;
+    const screenX = (e.clientX - rect.left) * cssToInternal;
+    const t = audioRef.current?.currentTime ?? 0;
+    const newT = t + (screenX - playheadXRef.current) / pxPerSecRef.current;
+    if (newT >= 0) onSeek(newT);
   }
 
   return (
-    <g opacity={opacity}>
-      {sustainEl}
-      {slideEl}
-      {shapeEl}
-      <text
-        x={x}
-        y={y + 4}
-        fontSize={12}
-        textAnchor="middle"
-        fill={muted ? "#aaa" : "#000"}
-        fontWeight="bold"
-      >
-        {fretText}
-      </text>
-      {topLabel && (
-        <text
-          x={x}
-          y={y - 16}
-          fontSize={11}
-          textAnchor="middle"
-          fill={topLabel.color}
-          fontWeight={600}
-          opacity={0.95}
-        >
-          {topLabel.text}
-        </text>
-      )}
-      {bendStr && (
-        <text x={x + 14} y={y - 8} fontSize={10} fill="#fc8" fontWeight={700}>
-          {bendStr}
-        </text>
-      )}
-    </g>
+    <canvas
+      ref={canvasRef}
+      onClick={onClick}
+      style={{
+        background: "#111",
+        borderRadius: 8,
+        display: "block",
+        cursor: "pointer",
+        width: "100%",
+        maxWidth: "100%",
+      }}
+    />
   );
 }
 

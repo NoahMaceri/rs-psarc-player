@@ -454,6 +454,12 @@ input[type="text"]:focus, select:focus {
   background: #555;
 }
 
+.speed-select {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  min-width: 64px;
+}
+
 /* Scan progress */
 .scan-progress {
   display: flex;
@@ -547,16 +553,3 @@ input[type="text"]:focus, select:focus {
   max-width: 100%;
 }
 
-.decoder-log {
-  margin-top: 8px;
-  font-size: 11px;
-  opacity: 0.7;
-}
-
-.decoder-log pre {
-  white-space: pre-wrap;
-  background: #15151a;
-  padding: 8px;
-  border-radius: 6px;
-  border: 1px solid #25252c;
-}

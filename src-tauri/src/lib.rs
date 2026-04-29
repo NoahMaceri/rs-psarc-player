@@ -163,14 +163,15 @@ fn scan_pass(
     folder: &str,
     cache: &str,
 ) -> Result<ScanOutcome, String> {
-    // stderr is inherited so the worker's `[scan] ...` lines stream live to
-    // the dev terminal — invaluable for diagnosing crashes mid-scan.
+    // stderr is dropped — the worker's chatty `[scan] ...` lines clutter the
+    // dev terminal during normal operation. Crash diagnosis can re-enable
+    // Stdio::inherit() temporarily if needed.
     let mut child = Command::new("node")
         .arg(script)
         .arg(folder)
         .arg(cache)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to spawn node: {}", e))?;
 
