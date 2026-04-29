@@ -862,6 +862,11 @@ function ResponsiveNoteHighway(props: {
 // motion. Off-screen notes are culled by a single time-window check.
 
 const HIGHWAY_FONT = 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif';
+// Monospaced family chosen for digit clarity at small sizes — every glyph
+// occupies the same advance, so "10", "12", "22" render with consistent
+// stroke weight and never look squeezed. Modern OS shells ship at least
+// one of these out of the box.
+const FRET_FONT = 'ui-monospace, "SF Mono", "Cascadia Mono", "Consolas", "Menlo", monospace';
 
 // Highlighting state for a note (or beat / diagram) based on where its x
 // range sits relative to the playhead. Sharp boundaries — no fade in /
@@ -1055,10 +1060,10 @@ function drawNote(
   }
 
   // ----- note shape — flashes solid white at the playhead -----
-  // Slightly larger radii give the bigger fret numerals a bit more breathing
-  // room without crowding the circle outline.
+  // Larger radii give the bigger fret numerals plenty of breathing room
+  // and make the colored ring more visible at speed.
   const isHarmonic = f.harmonic || f.pinchHarmonic;
-  const r = isChord ? 14 : 12;
+  const r = isChord ? 15 : 13;
   if (isHarmonic) {
     ctx.save();
     ctx.translate(x, y);
@@ -1089,28 +1094,40 @@ function drawNote(
     }
   }
 
-  // ----- fret numeral. Universal high-contrast treatment:
-  //   on colored note circles → white digit + thick opaque black halo
-  //   on white (flash/sustain) circles → solid black digit, no halo
-  // The halo is what carries contrast on every string color (yellow, green,
-  // blue, purple…), so the digit pops regardless of the underlying hue.
+  // ----- fret numeral. Three layered tricks for crisp, readable digits:
+  //   1. Tabular monospace font — uniform digit widths, optimized for glyphs
+  //      like "10", "12", "22" so they never look squeezed.
+  //   2. 17px / 800 weight — large and chunky enough that motion blur and
+  //      anti-aliasing can't degrade the strokes.
+  //   3. Thick opaque black halo + soft drop shadow under the white fill
+  //      give the digit two layers of contrast against any string color.
+  //
+  // On flashed/sustaining (white) shapes we flip to black fill with no halo
+  // since the white circle is already maximum contrast.
   const fretText = muted ? "X" : String(renderFret);
-  ctx.font = `900 16px ${HIGHWAY_FONT}`;
+  ctx.font = `800 17px ${FRET_FONT}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   if (isFlash) {
-    // Black on white needs no halo — already maximum contrast.
     ctx.fillStyle = "#000";
     ctx.fillText(fretText, x, y + 1);
   } else {
-    // Stroke first, fill on top — equivalent to SVG's paint-order: stroke fill.
-    ctx.strokeStyle = "rgba(0,0,0,0.95)";
+    // Soft black drop shadow — a subtle glow under the digit so it pops
+    // off saturated colors. Shadow is reset immediately after.
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1;
+    // Stroke first (carries the halo), fill on top (the white digit).
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.95)";
     ctx.lineWidth = 3;
     ctx.strokeText(fretText, x, y + 1);
     ctx.fillStyle = "#fff";
     ctx.fillText(fretText, x, y + 1);
+    ctx.restore();
   }
 
   // ----- top label (technique > chord name) -----
