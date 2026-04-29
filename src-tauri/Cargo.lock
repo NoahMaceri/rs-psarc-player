@@ -2935,10 +2935,12 @@ name = "psarc-player"
 version = "0.1.0"
 dependencies = [
  "ddsfile",
+ "hex",
  "image",
  "image_dds",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

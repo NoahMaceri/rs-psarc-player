@@ -10,14 +10,55 @@
 const fs = require("fs").promises;
 const path = require("path");
 const crypto = require("crypto");
+require("./psarcjs-patch"); // must come before requiring psarcjs
 const { PSARC } = require("psarcjs");
 
 // Bump this when scan output schema changes — old caches will be invalidated
 // and rescanned on next library refresh.
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 5;
+
+// Some malformed PSARCs cause psarcjs to spin in zlib decompression or get
+// stuck waiting on a buffer that never arrives. We bound how long any one
+// PSARC can take so a single bad file can't freeze the whole library scan.
+const PER_FILE_TIMEOUT_MS = 15_000;
 
 function log(msg) {
   process.stderr.write(`[scan] ${msg}\n`);
+}
+
+// Defensive: psarcjs can throw synchronously inside zlib stream callbacks
+// when given malformed data. Without this handler an unhandled stream error
+// kills the whole worker and freezes the scan from the frontend's view.
+process.on("uncaughtException", (err) => {
+  log(`uncaughtException (continuing): ${err && err.message ? err.message : err}`);
+});
+process.on("unhandledRejection", (err) => {
+  log(`unhandledRejection (continuing): ${err && err.message ? err.message : err}`);
+});
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      reject(new Error(`timeout after ${ms}ms: ${label}`));
+    }, ms);
+    promise.then(
+      (v) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(e);
+      },
+    );
+  });
 }
 
 function hashPath(p) {
@@ -278,6 +319,12 @@ async function fileExists(p) {
   }
 }
 
+// Emit a JSONL line on stdout. Each line is consumed by the Rust side which
+// turns progress lines into Tauri events for the frontend.
+function emit(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
 async function main() {
   const [, , folder, cacheRoot] = process.argv;
   if (!folder || !cacheRoot) {
@@ -288,14 +335,70 @@ async function main() {
 
   const psarcs = await walkPsarcs(folder);
   log(`found ${psarcs.length} psarc files under ${folder}`);
+  emit({ progress: { type: "start", total: psarcs.length, folder } });
 
   const entries = [];
   for (let i = 0; i < psarcs.length; i++) {
     const p = psarcs[i];
     log(`(${i + 1}/${psarcs.length}) ${p}`);
-    entries.push(await scanOne(p, cacheRoot));
+    emit({
+      progress: {
+        type: "scanning",
+        current: i,
+        total: psarcs.length,
+        path: p,
+      },
+    });
+
+    let entry;
+    try {
+      entry = await withTimeout(scanOne(p, cacheRoot), PER_FILE_TIMEOUT_MS, p);
+    } catch (e) {
+      // Either a timeout or an exception escaping scanOne's own try/catch.
+      // Build a stub errored entry so the rest of the library keeps scanning.
+      const msg = e && e.message ? e.message : String(e);
+      log(`scan failed for ${p}: ${msg}`);
+      const key = hashPath(p);
+      let mtime = 0;
+      try {
+        mtime = (await fs.stat(p)).mtimeMs;
+      } catch {}
+      entry = {
+        psarcPath: p,
+        key,
+        psarcMtime: mtime,
+        cacheVersion: CACHE_VERSION,
+        title: path.basename(p, ".psarc"),
+        artist: "",
+        album: "",
+        year: 0,
+        songLength: 0,
+        arrangementNames: [],
+        coverDds: null,
+        error: msg,
+      };
+      // Cache the failure so this file doesn't keep stalling future scans.
+      try {
+        const dir = path.join(cacheRoot, key);
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, "meta.json"), JSON.stringify(entry, null, 2));
+      } catch {}
+    }
+
+    entries.push(entry);
+    emit({
+      progress: {
+        type: "scanned",
+        current: i + 1,
+        total: psarcs.length,
+        path: p,
+        title: entry.title || null,
+        artist: entry.artist || null,
+        error: entry.error || null,
+      },
+    });
   }
-  process.stdout.write(JSON.stringify({ entries }) + "\n");
+  emit({ entries });
 }
 
 main().catch((e) => {

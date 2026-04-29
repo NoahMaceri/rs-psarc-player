@@ -454,6 +454,88 @@ input[type="text"]:focus, select:focus {
   background: #555;
 }
 
+/* Scan progress */
+.scan-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  background: #15151a;
+  border: 1px solid #25252c;
+  border-radius: 6px;
+}
+
+.scan-progress-bar {
+  height: 4px;
+  background: #2a2a30;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.scan-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #4a90e2, #b87fff);
+  transition: width 0.15s ease;
+}
+
+.scan-progress-label {
+  font-size: 11px;
+  color: #aaa;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Difficulty selector */
+.difficulty-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: #15151a;
+  border: 1px solid #25252c;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.difficulty-row label {
+  color: #888;
+  min-width: 70px;
+}
+
+.difficulty-slider {
+  flex: 1;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  height: 18px;
+}
+
+.difficulty-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  background: #2a2a30;
+  border-radius: 2px;
+}
+
+.difficulty-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  background: #b87fff;
+  border-radius: 50%;
+  margin-top: -5px;
+  cursor: pointer;
+}
+
+.difficulty-value {
+  font-variant-numeric: tabular-nums;
+  color: #ccc;
+  min-width: 90px;
+  text-align: right;
+}
+
 /* Highway */
 .highway-container {
   width: 100%;

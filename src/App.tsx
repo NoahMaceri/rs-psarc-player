@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
@@ -115,7 +116,80 @@ type LibraryEntry = {
 };
 
 const STRING_COLORS = ["#e74c3c", "#f39c12", "#f1c40f", "#27ae60", "#3498db", "#9b59b6"];
-const STRING_NAMES = ["E", "A", "D", "G", "B", "e"]; // standard, low→high; index 0 = low E
+
+// Standard tuning open-string MIDI notes, low→high (index 0 = thickest).
+// Guitar starts at E2 (40); bass is one octave lower starting at E1 (28).
+const GUITAR_BASE_MIDI = [40, 45, 50, 55, 59, 64]; // E2 A2 D3 G3 B3 E4
+const BASS_BASE_MIDI = [28, 33, 38, 43]; // E1 A1 D2 G2
+const NOTE_SHARPS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const NOTE_FLATS = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+
+// Tunings with downward (negative) offsets are conventionally written with
+// flats — Eb Standard's open low string is Eb, not D#. Tunings that go up are
+// written with sharps. When everything's natural, either spelling works and
+// we default to sharps (which is what naturals share anyway).
+function shouldUseFlats(tuning: number[] | undefined): boolean {
+  if (!tuning) return false;
+  let hasNeg = false;
+  let hasPos = false;
+  for (const v of tuning) {
+    if (v < 0) hasNeg = true;
+    if (v > 0) hasPos = true;
+  }
+  return hasNeg && !hasPos;
+}
+
+// SNG `tuning` is a per-string semitone offset from standard. Compute the
+// resulting open-string note name for the highway labels.
+function noteForString(s: number, tuning: number[] | undefined): string {
+  const base = tuning && tuning.length <= 4 ? BASS_BASE_MIDI : GUITAR_BASE_MIDI;
+  if (s < 0 || s >= base.length) return "";
+  const offset = tuning && tuning[s] != null ? tuning[s] : 0;
+  const midi = base[s] + offset;
+  const idx = ((midi % 12) + 12) % 12;
+  return shouldUseFlats(tuning) ? NOTE_FLATS[idx] : NOTE_SHARPS[idx];
+}
+
+function stringCountForTuning(tuning: number[] | undefined): number {
+  if (tuning && tuning.length === 4) return 4;
+  return 6;
+}
+
+// Recognize common named tunings so we can show "Drop D" / "Eb Standard" /
+// "DADGAD" instead of just a list of offsets.
+function tuningLabel(tuning: number[] | undefined): string {
+  if (!tuning || tuning.length === 0) return "?";
+  const isBass = tuning.length <= 4;
+  const eq = (a: number[]) => a.length === tuning.length && a.every((v, i) => v === tuning[i]);
+  const named: Array<[number[], string]> = isBass
+    ? [
+        [[0, 0, 0, 0], "Bass Standard (E)"],
+        [[-1, -1, -1, -1], "Bass Eb Standard"],
+        [[-2, -2, -2, -2], "Bass D Standard"],
+        [[-2, 0, 0, 0], "Bass Drop D"],
+      ]
+    : [
+        [[0, 0, 0, 0, 0, 0], "E Standard"],
+        [[-1, -1, -1, -1, -1, -1], "Eb Standard"],
+        [[-2, -2, -2, -2, -2, -2], "D Standard"],
+        [[-3, -3, -3, -3, -3, -3], "Db Standard"],
+        [[-4, -4, -4, -4, -4, -4], "C Standard"],
+        [[-2, 0, 0, 0, 0, 0], "Drop D"],
+        [[-3, -1, -1, -1, -1, -1], "Drop Db"],
+        [[-4, -2, -2, -2, -2, -2], "Drop C"],
+        [[-5, -3, -3, -3, -3, -3], "Drop B"],
+        [[-2, 0, 0, 0, -2, -2], "DADGAD"],
+        [[-2, -2, 0, 0, 0, -2], "Open G"],
+        [[-2, 0, 0, -1, -2, -2], "Open D"],
+      ];
+  for (const [pattern, name] of named) {
+    if (eq(pattern)) return name;
+  }
+  // Fallback: show open-string note sequence.
+  const notes: string[] = [];
+  for (let s = 0; s < tuning.length; s++) notes.push(noteForString(s, tuning));
+  return notes.join(" ");
+}
 
 function fmtDuration(sec: number) {
   if (!sec || !isFinite(sec)) return "—";
@@ -129,6 +203,11 @@ function App() {
   const [settings, setSettings] = useState<Settings>({ psarcFolder: null });
   const [library, setLibrary] = useState<LibraryEntry[]>([]);
   const [scanning, setScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
   const [filter, setFilter] = useState("");
   const [globalError, setGlobalError] = useState<string | null>(null);
 
@@ -143,6 +222,9 @@ function App() {
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  // Difficulty filter — null means "show full max-DD chart". Otherwise notes
+  // are filtered to those whose stored DD level is <= this value.
+  const [maxLevel, setMaxLevel] = useState<number | null>(null);
 
   // ---- Bootstrap: load settings, then auto-scan saved folder if present.
   useEffect(() => {
@@ -162,6 +244,7 @@ function App() {
 
   async function runScan(folder: string) {
     setScanning(true);
+    setScanProgress({ current: 0, total: 0, label: "Starting…" });
     setGlobalError(null);
     try {
       const lib = await invoke<LibraryEntry[]>("scan_library", { folder });
@@ -170,8 +253,44 @@ function App() {
       setGlobalError(typeof e === "string" ? e : e?.message ?? JSON.stringify(e));
     } finally {
       setScanning(false);
+      setScanProgress(null);
     }
   }
+
+  // Scan progress events from the worker (one per PSARC processed). The Rust
+  // backend forwards these as the "library://scan-progress" event.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<{
+      type: string;
+      current?: number;
+      total?: number;
+      path?: string;
+      title?: string | null;
+      artist?: string | null;
+    }>("library://scan-progress", (event) => {
+      const p = event.payload;
+      const current = p.current ?? 0;
+      const total = p.total ?? 0;
+      let label = "Scanning…";
+      if (p.type === "scanning" && p.path) {
+        const base = p.path.split(/[\\/]/).pop() || p.path;
+        label = `Reading ${base}`;
+      } else if (p.type === "scanned" && (p.title || p.path)) {
+        label = p.title
+          ? `${p.title}${p.artist ? ` — ${p.artist}` : ""}`
+          : (p.path || "").split(/[\\/]/).pop() || "";
+      } else if (p.type === "start" && total) {
+        label = `Found ${total} PSARC files`;
+      }
+      setScanProgress({ current, total, label });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   async function chooseFolder() {
     const picked = await open({ directory: true, multiple: false });
@@ -250,7 +369,23 @@ function App() {
   }, [playing]);
 
   const sng = result?.parsed.sngs[selectedSngIdx];
-  const allNotes = sng?.info?.notes ?? [];
+  const rawNotes = sng?.info?.notes ?? [];
+  // Highest stored DD level in the chart — used as the upper bound of the
+  // difficulty slider and as the default ("show everything").
+  const maxAvailableLevel = useMemo(() => {
+    let m = 0;
+    for (const n of rawNotes) if (n.level > m) m = n.level;
+    return m;
+  }, [rawNotes]);
+  const allNotes = useMemo(() => {
+    if (maxLevel == null || maxLevel >= maxAvailableLevel) return rawNotes;
+    return rawNotes.filter((n) => n.level <= maxLevel);
+  }, [rawNotes, maxLevel, maxAvailableLevel]);
+
+  // Reset the slider to "full chart" when the arrangement changes.
+  useEffect(() => {
+    setMaxLevel(null);
+  }, [selectedSngIdx, result]);
 
   function togglePlay() {
     const a = audioRef.current;
@@ -276,6 +411,12 @@ function App() {
     if (!allNotes.length) return [];
     return allNotes.filter((n) => n.time >= currentTime - 0.2 && n.time <= currentTime + lookAhead);
   }, [allNotes, currentTime]);
+
+  const upcomingBeats = useMemo(() => {
+    const beats = sng?.info?.beats;
+    if (!beats || !beats.length) return [];
+    return beats.filter((b) => b.time >= currentTime - 0.2 && b.time <= currentTime + lookAhead);
+  }, [sng, currentTime]);
 
   const currentSection = useMemo(() => {
     if (!sng?.info?.sections) return null;
@@ -305,16 +446,16 @@ function App() {
         decodeLog={decodeLog}
         sng={sng}
         upcoming={upcoming}
+        upcomingBeats={upcomingBeats}
         currentTime={currentTime}
         duration={duration}
         playing={playing}
         lookAhead={lookAhead}
         currentSection={currentSection}
         selectedSngIdx={selectedSngIdx}
-        setSelectedSngIdx={(i) => {
-          setSelectedSngIdx(i);
-          seekTo(0);
-        }}
+        setSelectedSngIdx={setSelectedSngIdx}
+        maxLevel={maxLevel}
+        setMaxLevel={setMaxLevel}
         onBack={backToLibrary}
         onTogglePlay={togglePlay}
         onSeek={seekTo}
@@ -344,6 +485,26 @@ function App() {
       </header>
 
       {globalError && <pre className="error-box">{globalError}</pre>}
+
+      {scanning && scanProgress && (
+        <div className="scan-progress">
+          <div className="scan-progress-bar">
+            <div
+              className="scan-progress-fill"
+              style={{
+                width: scanProgress.total > 0
+                  ? `${Math.round((scanProgress.current / scanProgress.total) * 100)}%`
+                  : "0%",
+              }}
+            />
+          </div>
+          <div className="scan-progress-label">
+            {scanProgress.total > 0
+              ? `${scanProgress.current} / ${scanProgress.total} · ${scanProgress.label}`
+              : scanProgress.label}
+          </div>
+        </div>
+      )}
 
       {!settings.psarcFolder ? (
         <div className="empty">
@@ -433,6 +594,7 @@ function PlayerView(props: {
   decodeLog: string;
   sng: Sng | undefined;
   upcoming: ParsedNote[];
+  upcomingBeats: ParsedBeat[];
   currentTime: number;
   duration: number;
   playing: boolean;
@@ -440,6 +602,8 @@ function PlayerView(props: {
   currentSection: ParsedSection | null;
   selectedSngIdx: number;
   setSelectedSngIdx: (i: number) => void;
+  maxLevel: number | null;
+  setMaxLevel: (n: number | null) => void;
   onBack: () => void;
   onTogglePlay: () => void;
   onSeek: (t: number) => void;
@@ -457,6 +621,7 @@ function PlayerView(props: {
     decodeLog,
     sng,
     upcoming,
+    upcomingBeats,
     currentTime,
     duration,
     playing,
@@ -464,6 +629,8 @@ function PlayerView(props: {
     currentSection,
     selectedSngIdx,
     setSelectedSngIdx,
+    maxLevel,
+    setMaxLevel,
     onBack,
     onTogglePlay,
     onSeek,
@@ -473,6 +640,8 @@ function PlayerView(props: {
     onPause,
     onEnded,
   } = props;
+  const maxAvailableLevel = sng?.info?.maxDifficulty ?? 0;
+  const effectiveLevel = maxLevel ?? maxAvailableLevel;
 
   const totalLen = duration || sng?.info?.songLength || 0;
 
@@ -496,9 +665,15 @@ function PlayerView(props: {
           </div>
           {sng?.info && (
             <div className="player-sub muted">
-              Tuning [{sng.info.tuning?.join(", ")}] · {sng.info.beatCount} beats ·{" "}
-              {sng.info.phraseCount} phrases · {sng.info.noteCount} notes ·{" "}
-              {sng.info.levelCount} DD levels
+              Tuning: {tuningLabel(sng.info.tuning)}
+              {sng.info.capo != null && sng.info.capo > 0 && (
+                <span> · Capo {sng.info.capo}</span>
+              )}
+              {" · "}
+              {sng.info.beatCount} beats · {sng.info.phraseCount} phrases ·{" "}
+              {upcoming.length > 0
+                ? `${sng.info.noteCount} notes (max DD: ${sng.info.maxDifficulty})`
+                : `${sng.info.noteCount} notes`}
               {currentSection && (
                 <span className="section-badge"> · {currentSection.name}</span>
               )}
@@ -584,12 +759,37 @@ function PlayerView(props: {
             <span className="time">{fmtDuration(totalLen)}</span>
           </div>
 
+          {sng?.info && maxAvailableLevel > 0 && (
+            <div className="difficulty-row">
+              <label>Difficulty:</label>
+              <input
+                type="range"
+                min={0}
+                max={maxAvailableLevel}
+                step={1}
+                value={effectiveLevel}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setMaxLevel(v >= maxAvailableLevel ? null : v);
+                }}
+                className="difficulty-slider"
+              />
+              <span className="difficulty-value">
+                {effectiveLevel} / {maxAvailableLevel}
+                {effectiveLevel >= maxAvailableLevel && <span className="muted"> (full)</span>}
+              </span>
+            </div>
+          )}
+
           {sng?.info && (
             <ResponsiveNoteHighway
               upcoming={upcoming}
+              upcomingBeats={upcomingBeats}
               currentTime={currentTime}
               lookAhead={lookAhead}
               chords={sng.info.chordTemplates}
+              tuning={sng.info.tuning}
+              onSeek={onSeek}
             />
           )}
 
@@ -607,9 +807,12 @@ function PlayerView(props: {
 
 function ResponsiveNoteHighway(props: {
   upcoming: ParsedNote[];
+  upcomingBeats: ParsedBeat[];
   currentTime: number;
   lookAhead: number;
   chords: ChordTemplate[];
+  tuning: number[] | undefined;
+  onSeek: (t: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(900);
@@ -634,41 +837,334 @@ function ResponsiveNoteHighway(props: {
   );
 }
 
+/**
+ * Tiny fretboard diagram showing the chord shape: strings vertical, frets
+ * horizontal, dots with finger numbers at fingered positions, X / O above
+ * the nut for muted / open strings.
+ *
+ * `frets` and `fingers` are 6-element arrays from the SNG ChordTemplate.
+ *   frets[s]:  -1 = unplayed, 0 = open, N = pressed at fret N
+ *   fingers[s]: -1 = unspecified, 1..4 = which finger
+ *
+ * For chords whose lowest fingered fret is >4 we shift the fretboard window
+ * to start at that fret, with a small "5fr" annotation to the left.
+ */
+function ChordDiagram({
+  x,
+  y,
+  width: w,
+  height: h,
+  tpl,
+  stringCount,
+  opacity,
+}: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  tpl: ChordTemplate;
+  stringCount: number;
+  opacity: number;
+}) {
+  const frets = tpl.frets ?? [];
+  const fingers = tpl.fingers ?? [];
+  // Render only the strings the chart actually uses (4 for bass, 6 for guitar).
+  const N = Math.min(stringCount, 6);
+  const fretted: number[] = [];
+  for (let s = 0; s < N; s++) if (frets[s] > 0) fretted.push(frets[s]);
+  const minFret = fretted.length ? Math.min(...fretted) : 1;
+  const startFret = minFret > 4 ? minFret : 1;
+  const fretsToShow = 4;
+
+  const labelHeight = 12;
+  const headerHeight = 10;
+  const bodyTop = labelHeight + headerHeight;
+  const bodyHeight = h - bodyTop - 2;
+  const gap = w / (N - 1);
+  const fretSpacing = bodyHeight / fretsToShow;
+
+  const stringX = (s: number) => s * gap;
+
+  return (
+    <g transform={`translate(${x}, ${y})`} opacity={opacity}>
+      {/* Chord name */}
+      {tpl.name && (
+        <text
+          x={w / 2}
+          y={9}
+          fontSize={11}
+          fontWeight={600}
+          textAnchor="middle"
+          fill="#fff"
+          pointerEvents="none"
+        >
+          {tpl.name}
+        </text>
+      )}
+
+      {/* X / O markers above the nut */}
+      {Array.from({ length: N }).map((_, s) => {
+        const f = frets[s];
+        if (f === undefined || f === -1) {
+          return (
+            <text
+              key={`x${s}`}
+              x={stringX(s)}
+              y={bodyTop - 1}
+              fontSize={9}
+              textAnchor="middle"
+              fill="#888"
+              pointerEvents="none"
+            >
+              ×
+            </text>
+          );
+        }
+        if (f === 0) {
+          return (
+            <circle
+              key={`o${s}`}
+              cx={stringX(s)}
+              cy={bodyTop - 4}
+              r={2.5}
+              fill="none"
+              stroke="#aaa"
+              strokeWidth={1}
+              pointerEvents="none"
+            />
+          );
+        }
+        return null;
+      })}
+
+      {/* Frets (horizontal lines). Top line is the nut — thicker when at fret 1. */}
+      {Array.from({ length: fretsToShow + 1 }).map((_, i) => {
+        const yLine = bodyTop + i * fretSpacing;
+        const isNut = i === 0 && startFret === 1;
+        return (
+          <line
+            key={`f${i}`}
+            x1={0}
+            x2={(N - 1) * gap}
+            y1={yLine}
+            y2={yLine}
+            stroke="#888"
+            strokeWidth={isNut ? 2 : 0.6}
+            pointerEvents="none"
+          />
+        );
+      })}
+
+      {/* Strings (vertical lines) */}
+      {Array.from({ length: N }).map((_, s) => (
+        <line
+          key={`s${s}`}
+          x1={stringX(s)}
+          x2={stringX(s)}
+          y1={bodyTop}
+          y2={bodyTop + fretsToShow * fretSpacing}
+          stroke="#888"
+          strokeWidth={0.6}
+          pointerEvents="none"
+        />
+      ))}
+
+      {/* Starting fret indicator (e.g. "5fr") when not at the nut */}
+      {startFret > 1 && (
+        <text
+          x={-4}
+          y={bodyTop + fretSpacing / 2 + 3}
+          fontSize={8}
+          textAnchor="end"
+          fill="#aaa"
+          pointerEvents="none"
+        >
+          {startFret}fr
+        </text>
+      )}
+
+      {/* Dots at fingered positions */}
+      {Array.from({ length: N }).map((_, s) => {
+        const f = frets[s];
+        if (f == null || f <= 0) return null;
+        const fretIdx = f - startFret;
+        if (fretIdx < 0 || fretIdx >= fretsToShow) return null;
+        const cx = stringX(s);
+        const cy = bodyTop + fretIdx * fretSpacing + fretSpacing / 2;
+        const finger = fingers[s];
+        return (
+          <g key={`d${s}`} pointerEvents="none">
+            <circle cx={cx} cy={cy} r={4.5} fill="#fff" />
+            {finger >= 1 && finger <= 4 && (
+              <text
+                x={cx}
+                y={cy + 3}
+                fontSize={7}
+                textAnchor="middle"
+                fill="#000"
+                fontWeight={700}
+              >
+                {finger}
+              </text>
+            )}
+          </g>
+        );
+      })}
+    </g>
+  );
+}
+
 function NoteHighway({
   upcoming,
+  upcomingBeats,
   currentTime,
   lookAhead,
   chords,
   width,
+  tuning,
+  onSeek,
 }: {
   upcoming: ParsedNote[];
+  upcomingBeats: ParsedBeat[];
   currentTime: number;
   lookAhead: number;
   chords: ChordTemplate[];
   width: number;
+  tuning: number[] | undefined;
+  onSeek: (t: number) => void;
 }) {
-  const height = 320;
-  const padding = 50;
-  const stringCount = 6;
-  const stringGap = (height - 60) / (stringCount + 1);
+  // Layout: y=0..70 is the "chord diagrams" band, y=20 has measure numbers,
+  // y=80..stringBottom holds the strings, last 26px at the bottom hold the
+  // legend.
+  const height = 400;
+  const padding = 56;
+  const xRangeEnd = width - 30;
+  const stringTop = 80;
+  const legendBottom = 26;
+  // Bass charts have 4 strings; standard guitar 6. The dynamic count keeps
+  // bass tabs from rendering 2 unused string lines on top.
+  const stringCount = stringCountForTuning(tuning);
+  const stringGap = (height - stringTop - legendBottom) / (stringCount + 1);
 
   function xForTime(t: number) {
     const ratio = (t - currentTime) / lookAhead;
-    return padding + ratio * (width - padding - 30);
+    return padding + ratio * (xRangeEnd - padding);
+  }
+  function timeForX(px: number) {
+    const ratio = (px - padding) / (xRangeEnd - padding);
+    return currentTime + ratio * lookAhead;
+  }
+
+  // Opacity ramp keyed off distance from the playhead. Notes are slightly
+  // subdued while upcoming, brighten ("light up") as they cross the playhead,
+  // and fade out once they've passed. The transitions are smooth — currentTime
+  // updates per-frame via rAF so each note's x changes continuously.
+  function opacityForX(x: number): number {
+    const dx = x - padding; // > 0 = upcoming, < 0 = passed
+    if (dx > 16) return 0.65; // upcoming — slightly darker
+    if (dx > 0) return 0.65 + 0.35 * (1 - dx / 16); // ramp up to 1.0 as it approaches
+    if (dx > -10) return 1; // crossing the playhead — fully lit
+    if (dx > -40) return 1 - 0.7 * ((-dx - 10) / 30); // fade 1.0 → 0.3
+    return 0.3;
   }
 
   // String index in SNG: 0 = low E (thickest). We render low E at the bottom.
   function yForString(s: number) {
     const flipped = stringCount - 1 - s;
-    return 30 + (flipped + 1) * stringGap;
+    return stringTop + (flipped + 1) * stringGap;
+  }
+  const stringAreaTop = stringTop + stringGap;
+  const stringAreaBottom = stringTop + stringCount * stringGap;
+
+  // Pre-compute chord diagrams along the top band. Greedily skip diagrams
+  // that would overlap the previous one to keep the row readable.
+  const diagramWidth = 50;
+  const diagramHeight = 56;
+  const chordDiagrams: React.ReactNode[] = [];
+  let lastDiagramRight = -1000;
+  for (let i = 0; i < upcoming.length; i++) {
+    const n = upcoming[i];
+    if (n.chordId < 0) continue;
+    const tpl = chords[n.chordId];
+    if (!tpl) continue;
+    const cx = xForTime(n.time);
+    const left = cx - diagramWidth / 2;
+    if (left < lastDiagramRight + 6) continue;
+    if (cx < padding - 20 || cx > width + 10) continue;
+    chordDiagrams.push(
+      <ChordDiagram
+        key={`cd${i}`}
+        x={left}
+        y={6}
+        width={diagramWidth}
+        height={diagramHeight}
+        tpl={tpl}
+        stringCount={stringCount}
+        opacity={opacityForX(cx)}
+      />,
+    );
+    lastDiagramRight = left + diagramWidth;
+  }
+
+  // Click anywhere on the highway to seek to that time.
+  function onSvgClick(e: React.MouseEvent<SVGSVGElement>) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    // Account for the SVG being scaled up by CSS (width: 100%).
+    const cssToInternal = width / rect.width;
+    const px = (e.clientX - rect.left) * cssToInternal;
+    const t = timeForX(px);
+    if (t >= 0) onSeek(t);
   }
 
   return (
     <svg
       width={width}
       height={height}
-      style={{ background: "#111", borderRadius: 8, display: "block" }}
+      onClick={onSvgClick}
+      style={{ background: "#111", borderRadius: 8, display: "block", cursor: "pointer" }}
     >
+      {/* Chord diagram strip across the top */}
+      {chordDiagrams}
+
+      {/* Beat lines: light vertical lines at every beat, brighter at downbeats.
+          Drawn behind everything in the string area. */}
+      {upcomingBeats.map((b, i) => {
+        const x = xForTime(b.time);
+        if (x < 0 || x > width) return null;
+        const isDownbeat = b.measure >= 0 && b.beat === 0;
+        return (
+          <line
+            key={`beat${i}`}
+            x1={x}
+            x2={x}
+            y1={stringAreaTop - 4}
+            y2={stringAreaBottom + 4}
+            stroke={isDownbeat ? "#555" : "#262626"}
+            strokeWidth={isDownbeat ? 1.4 : 1}
+            strokeDasharray={isDownbeat ? undefined : "2 3"}
+            pointerEvents="none"
+          />
+        );
+      })}
+      {/* Measure numbers on downbeats — placed above the string area */}
+      {upcomingBeats
+        .filter((b) => b.measure >= 0 && b.beat === 0)
+        .map((b, i) => {
+          const x = xForTime(b.time);
+          if (x < padding - 10 || x > width - 10) return null;
+          return (
+            <text
+              key={`m${i}`}
+              x={x + 3}
+              y={stringAreaTop - 8}
+              fontSize={9}
+              fill="#777"
+              pointerEvents="none"
+            >
+              {b.measure + 1}
+            </text>
+          );
+        })}
       {/* String lines */}
       {Array.from({ length: stringCount }).map((_, i) => (
         <line
@@ -683,7 +1179,8 @@ function NoteHighway({
         />
       ))}
 
-      {/* String labels */}
+      {/* String labels — show the actual open-string note for the current
+          tuning (so Drop D shows D on the low string, Eb shows Eb, etc.) */}
       {Array.from({ length: stringCount }).map((_, i) => (
         <text
           key={`l${i}`}
@@ -693,7 +1190,7 @@ function NoteHighway({
           fill={STRING_COLORS[i]}
           fontWeight="bold"
         >
-          {STRING_NAMES[i]}
+          {noteForString(i, tuning)}
         </text>
       ))}
 
@@ -701,28 +1198,75 @@ function NoteHighway({
       <line
         x1={padding}
         x2={padding}
-        y1={0}
-        y2={height}
+        y1={stringAreaTop - 12}
+        y2={stringAreaBottom + 12}
         stroke="#fff"
         strokeOpacity={0.7}
         strokeWidth={2}
+        pointerEvents="none"
       />
 
-      {/* Notes */}
-      {upcoming.map((n, idx) => (
-        <NoteGlyph
-          key={idx}
-          n={n}
-          x={xForTime(n.time)}
-          xEnd={xForTime(n.time + n.sustain)}
-          y={yForString(n.string)}
-          dimmed={xForTime(n.time) < padding - 30}
-          chords={chords}
-        />
-      ))}
+      {/* Notes (chord notes are expanded to all strings of the chord template) */}
+      {upcoming.flatMap((n, idx) => {
+        const x = xForTime(n.time);
+        const xEnd = xForTime(n.time + n.sustain);
+        const opacity = opacityForX(x);
+        const tpl = n.chordId >= 0 ? chords[n.chordId] : undefined;
+
+        // Single (non-chord) note: render as before.
+        if (!tpl) {
+          return [
+            <NoteGlyph
+              key={`n${idx}`}
+              n={n}
+              x={x}
+              xEnd={xEnd}
+              y={yForString(n.string)}
+              opacity={opacity}
+              chordLabel={null}
+              fretOverride={null}
+            />,
+          ];
+        }
+
+        // Chord: render one circle per string in the chord template that has
+        // a fret >= 0. The chord name only renders above the topmost string.
+        const stringsInChord: number[] = [];
+        for (let s = 0; s < 6; s++) {
+          if (tpl.frets[s] >= 0) stringsInChord.push(s);
+        }
+        if (stringsInChord.length === 0) {
+          return [
+            <NoteGlyph
+              key={`n${idx}`}
+              n={n}
+              x={x}
+              xEnd={xEnd}
+              y={yForString(n.string)}
+              opacity={opacity}
+              chordLabel={tpl.name || null}
+              fretOverride={null}
+            />,
+          ];
+        }
+        // Topmost string = highest s value (rendered at the top of the highway).
+        const topString = Math.max(...stringsInChord);
+        return stringsInChord.map((s) => (
+          <NoteGlyph
+            key={`n${idx}-${s}`}
+            n={n}
+            x={x}
+            xEnd={xEnd}
+            y={yForString(s)}
+            opacity={opacity}
+            chordLabel={s === topString ? tpl.name || "" : null}
+            fretOverride={{ string: s, fret: tpl.frets[s] }}
+          />
+        ));
+      })}
 
       {/* Legend */}
-      <g transform={`translate(${padding}, ${height - 14})`} fontSize={10} fill="#777">
+      <g transform={`translate(${padding}, ${height - 8})`} fontSize={10} fill="#777" pointerEvents="none">
         <text x={0} y={0}>h hammer-on</text>
         <text x={86} y={0}>p pull-off</text>
         <text x={158} y={0}>T tap</text>
@@ -754,20 +1298,31 @@ function NoteGlyph({
   x,
   xEnd,
   y,
-  dimmed,
-  chords,
+  opacity,
+  chordLabel,
+  fretOverride,
 }: {
   n: ParsedNote;
   x: number;
   xEnd: number;
   y: number;
-  dimmed: boolean;
-  chords: ChordTemplate[];
+  // 0..1 — the parent computes this from the note's distance to the playhead
+  // so notes brighten as they cross and fade after passing.
+  opacity: number;
+  // When this glyph is part of a chord expansion, the parent passes the
+  // resolved label here (null = don't render a top label, "" = chord but
+  // not the topmost string).
+  chordLabel: string | null;
+  // For chord expansion the parent overrides which string/fret this glyph
+  // renders so the original record's `string`/`fret` are ignored.
+  fretOverride: { string: number; fret: number } | null;
 }) {
-  if (n.string < 0 || n.string > 5) return null;
-  const color = STRING_COLORS[n.string];
+  const renderString = fretOverride ? fretOverride.string : n.string;
+  const renderFret = fretOverride ? fretOverride.fret : n.fret;
+  if (renderString < 0 || renderString > 5) return null;
+  const color = STRING_COLORS[renderString];
   const f = n.flags;
-  const isChord = n.chordId >= 0 && !!chords[n.chordId];
+  const isChord = n.chordId >= 0;
   const sustainW = n.sustain > 0 ? Math.max(0, xEnd - x) : 0;
   const muted = f.fretHandMute || f.mute;
 
@@ -899,17 +1454,18 @@ function NoteGlyph({
   }
 
   // ----- fret label (X for mute, otherwise fret number) -----
-  const fretText = muted ? "X" : String(n.fret);
+  const fretText = muted ? "X" : String(renderFret);
 
   // ----- top label (priority: technique > chord name) -----
+  // For chord glyphs, only the topmost string passes a non-empty chordLabel —
+  // the rest pass "" so we skip rendering the chord name on every string.
   let topLabel: { text: string; color: string } | null = null;
   if (f.hammerOn) topLabel = { text: "h", color: "#7df" };
   else if (f.pullOff) topLabel = { text: "p", color: "#7df" };
   else if (f.tap) topLabel = { text: "T", color: "#fea" };
   else if (f.slap) topLabel = { text: "S", color: "#fea" };
   else if (f.pluck) topLabel = { text: "P", color: "#fea" };
-  else if (isChord && chords[n.chordId]?.name)
-    topLabel = { text: chords[n.chordId].name, color: "#fff" };
+  else if (chordLabel) topLabel = { text: chordLabel, color: "#fff" };
 
   // ----- bend amount -----
   let bendStr: string | null = null;
@@ -920,7 +1476,7 @@ function NoteGlyph({
   }
 
   return (
-    <g opacity={dimmed ? 0.35 : 1}>
+    <g opacity={opacity}>
       {sustainEl}
       {slideEl}
       {shapeEl}

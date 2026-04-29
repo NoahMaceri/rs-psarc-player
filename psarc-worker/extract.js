@@ -6,6 +6,7 @@
 const fs = require("fs").promises;
 const fsSync = require("fs");
 const path = require("path");
+require("./psarcjs-patch"); // must come before requiring psarcjs
 const { PSARC, SNG } = require("psarcjs");
 
 const PLATFORM_WINDOWS = 0; // psarcjs Platform enum

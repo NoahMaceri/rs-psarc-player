@@ -1,6 +1,21 @@
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use tauri::Manager;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager};
+
+// Must match scan.js's CACHE_VERSION. Bump both when the cache schema
+// changes so old caches get re-scanned.
+const SCAN_CACHE_VERSION: u32 = 5;
+// Slightly longer than scan.js's PER_FILE_TIMEOUT_MS so the worker's own
+// timeout has a chance to fire first (cleaner shutdown, errored entry gets
+// written by the worker itself). Only triggers for the case where the worker
+// is so blocked on sync CPU that even setTimeout can't run.
+const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(22);
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(serde::Serialize)]
 struct ExtractResult {
@@ -84,6 +99,206 @@ fn convert_dds_to_png(dds_path: &Path, png_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Compute the same 16-hex-char path digest scan.js uses (sha256, first 16 chars).
+/// Used so the Rust side can write stall-marker meta.json files into the same
+/// per-PSARC cache directory the JS worker reads from.
+fn compute_psarc_key(path: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(path.as_bytes());
+    let full = hex::encode(h.finalize());
+    full.chars().take(16).collect()
+}
+
+/// Cache an errored entry for a PSARC that the scan worker stalled on. On the
+/// next scan pass the worker will hit this cache hit and skip the file in
+/// milliseconds, letting us power through the rest of the library.
+fn write_stall_marker(cache_dir: &Path, psarc_path: &str) -> std::io::Result<()> {
+    let key = compute_psarc_key(psarc_path);
+    let dir = cache_dir.join(&key);
+    std::fs::create_dir_all(&dir)?;
+    let meta_path = dir.join("meta.json");
+    let mtime_ms: f64 = std::fs::metadata(psarc_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let title = Path::new(psarc_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| psarc_path.to_string());
+    let meta = serde_json::json!({
+        "psarcPath": psarc_path,
+        "key": key,
+        "psarcMtime": mtime_ms,
+        "cacheVersion": SCAN_CACHE_VERSION,
+        "title": title,
+        "artist": "",
+        "album": "",
+        "year": 0,
+        "songLength": 0,
+        "arrangementNames": [],
+        "coverDds": null,
+        "error": "scan timed out (worker hung; killed by watchdog)"
+    });
+    std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap())
+}
+
+enum ScanOutcome {
+    Completed(Vec<serde_json::Value>),
+    Stalled(Option<String>),
+}
+
+/// Run one pass of the scan worker. Returns:
+///   - Completed(entries) when the worker finished cleanly
+///   - Stalled(path)      when the watchdog killed a hung worker
+///   - Err(...)           on a clean, non-stall failure
+///
+/// The watchdog runs on a side thread, watches the time since the last stdout
+/// line, and calls child.kill() if nothing arrives within WATCHDOG_TIMEOUT.
+fn scan_pass(
+    app: &tauri::AppHandle,
+    script: &Path,
+    folder: &str,
+    cache: &str,
+) -> Result<ScanOutcome, String> {
+    // stderr is inherited so the worker's `[scan] ...` lines stream live to
+    // the dev terminal — invaluable for diagnosing crashes mid-scan.
+    let mut child = Command::new("node")
+        .arg(script)
+        .arg(folder)
+        .arg(cache)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("failed to spawn node: {}", e))?;
+
+    let stdout = child.stdout.take().ok_or("could not capture stdout")?;
+    let child = Arc::new(Mutex::new(child));
+
+    let last_seen = Arc::new(Mutex::new(Instant::now()));
+    let current_file: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stop_watchdog = Arc::new(AtomicBool::new(false));
+    let watchdog_killed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    // ---- Watchdog thread ----
+    let watchdog = {
+        let child = Arc::clone(&child);
+        let last_seen = Arc::clone(&last_seen);
+        let current_file = Arc::clone(&current_file);
+        let stop_watchdog = Arc::clone(&stop_watchdog);
+        let watchdog_killed = Arc::clone(&watchdog_killed);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(WATCHDOG_INTERVAL);
+                if stop_watchdog.load(Ordering::Relaxed) {
+                    return;
+                }
+                let elapsed = last_seen.lock().unwrap().elapsed();
+                if elapsed > WATCHDOG_TIMEOUT {
+                    let stalled = current_file.lock().unwrap().clone();
+                    *watchdog_killed.lock().unwrap() = stalled;
+                    let _ = child.lock().unwrap().kill();
+                    return;
+                }
+            }
+        })
+    };
+
+    // ---- Stdout reader (main thread) ----
+    let mut final_value: Option<serde_json::Value> = None;
+    {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            *last_seen.lock().unwrap() = Instant::now();
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if let Some(progress) = val.get("progress") {
+                if let Some(t) = progress.get("type").and_then(|v| v.as_str()) {
+                    if t == "scanning" {
+                        let p = progress
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        *current_file.lock().unwrap() = p;
+                    } else if t == "scanned" {
+                        *current_file.lock().unwrap() = None;
+                    }
+                }
+                let _ = app.emit("library://scan-progress", progress.clone());
+            } else if val.get("entries").is_some() || val.get("error").is_some() {
+                final_value = Some(val);
+            }
+        }
+    }
+
+    // Stop the watchdog (clean shutdown path) before reaping the child.
+    stop_watchdog.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
+
+    let status = child
+        .lock()
+        .unwrap()
+        .wait()
+        .map_err(|e| format!("worker wait: {}", e))?;
+
+    let stall_path = watchdog_killed.lock().unwrap().clone();
+    // The worker may also have died on its own (uncaught exception, OOM,
+    // native crash) WHILE working on a file. Capture that file too — to
+    // the retry loop it looks the same as a watchdog kill.
+    let in_flight = current_file.lock().unwrap().clone();
+
+    if let Some(p) = stall_path.as_ref() {
+        let _ = app.emit(
+            "library://scan-progress",
+            serde_json::json!({ "type": "stalled", "path": p }),
+        );
+        return Ok(ScanOutcome::Stalled(Some(p.clone())));
+    }
+
+    if !status.success() {
+        if let Some(p) = in_flight {
+            // Worker died with a file in progress — almost always something
+            // pathological about that specific PSARC. Mark it as errored
+            // and let the caller restart.
+            eprintln!(
+                "scan worker exited {:?} while processing {} — marking and retrying",
+                status.code(),
+                p
+            );
+            let _ = app.emit(
+                "library://scan-progress",
+                serde_json::json!({ "type": "crashed", "path": p, "code": status.code() }),
+            );
+            return Ok(ScanOutcome::Stalled(Some(p)));
+        }
+        // No file in flight — propagate as a genuine error.
+        return Err(format!("scan worker exited {:?}", status.code()));
+    }
+
+    let val = final_value.ok_or("scan worker produced no result line")?;
+    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    let arr = val
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .ok_or("scan output missing 'entries'")?
+        .clone();
+    Ok(ScanOutcome::Completed(arr))
+}
+
 #[tauri::command]
 async fn scan_library(app: tauri::AppHandle, folder: String) -> Result<Vec<LibraryEntry>, String> {
     let script = worker_script("scan.js");
@@ -95,40 +310,33 @@ async fn scan_library(app: tauri::AppHandle, folder: String) -> Result<Vec<Libra
     std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     let cache_str = cache.to_string_lossy().into_owned();
 
-    let output = Command::new("node")
-        .arg(&script)
-        .arg(&folder)
-        .arg(&cache_str)
-        .output()
-        .map_err(|e| format!("failed to spawn node: {}", e))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    if !output.status.success() {
-        return Err(format!(
-            "scan worker exited {:?}\nstderr:\n{}",
-            output.status.code(),
-            stderr
-        ));
+    // Run the worker in a loop. If the watchdog kills it mid-scan we mark
+    // the offending file as errored in cache and retry; the next worker hits
+    // cache for everything already done and resumes from where we stopped.
+    let entries_arr: Vec<serde_json::Value>;
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        if attempts > 50 {
+            return Err("scan retry limit exceeded — too many stalled files".into());
+        }
+        match scan_pass(&app, &script, &folder, &cache_str)? {
+            ScanOutcome::Completed(arr) => {
+                entries_arr = arr;
+                break;
+            }
+            ScanOutcome::Stalled(path) => {
+                if let Some(p) = path {
+                    let _ = write_stall_marker(&cache, &p);
+                } else {
+                    // Worker died with no progress at all — bail.
+                    return Err("worker stalled before any progress".into());
+                }
+                // loop and retry
+            }
+        }
     }
-
-    let last_line = stdout
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .ok_or("scan worker produced no output")?;
-
-    let val: serde_json::Value = serde_json::from_str(last_line)
-        .map_err(|e| format!("parse scan output: {}\nraw: {}", e, last_line))?;
-    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
-        return Err(err.to_string());
-    }
-
-    let entries_arr = val
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .ok_or("scan output missing 'entries'")?;
+    let entries_arr = &entries_arr;
 
     let mut out = Vec::new();
     for e in entries_arr {
