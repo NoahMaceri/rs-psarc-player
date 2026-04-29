@@ -863,6 +863,45 @@ function ResponsiveNoteHighway(props: {
 
 const HIGHWAY_FONT = 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif';
 
+// Highlighting state for a note (or beat / diagram) based on where its x
+// range sits relative to the playhead. Sharp boundaries — no fade in /
+// fade out — except for the "sustaining" state, where alpha fades smoothly
+// across the held duration so a long note dims to passed by the time the
+// sustain ends.
+//   upcoming   → 0.7α, colored
+//   flash      → 1.0α, white shape (the strike moment)
+//   sustaining → fades 1.0α → 0.2α across sustain, white shape held
+//   passed     → 0.18α, colored
+type NoteState = "upcoming" | "flash" | "sustaining" | "passed";
+
+interface Highlight {
+  state: NoteState;
+  alpha: number;
+}
+
+const FLASH_HALF_WIDTH = 10; // ±10px around the playhead = the "strike" window
+const SUSTAIN_END_ALPHA = 0.2; // alpha at the end of the sustain fade
+const BEND_PX_PER_STEP = 9; // vertical rise per "step" (whole-tone) of bend
+
+// xStart = where the note's head currently sits on screen,
+// xEnd   = where the sustain ends on screen (== xStart for things without sustain).
+function highlightForX(xStart: number, xEnd: number, playheadX: number): Highlight {
+  const dx = xStart - playheadX;
+  if (dx > FLASH_HALF_WIDTH) return { state: "upcoming", alpha: 0.7 };
+  if (dx >= -FLASH_HALF_WIDTH) return { state: "flash", alpha: 1 };
+  // Past the strike. If a sustain still extends past the playhead, we're
+  // holding the note — keep the flash visual but fade alpha across it.
+  const sustainPx = xEnd - xStart;
+  if (sustainPx > 2 * FLASH_HALF_WIDTH && xEnd - playheadX > FLASH_HALF_WIDTH) {
+    const progress = Math.max(0, Math.min(1, -dx / sustainPx));
+    return {
+      state: "sustaining",
+      alpha: 1 - progress * (1 - SUSTAIN_END_ALPHA),
+    };
+  }
+  return { state: "passed", alpha: 0.18 };
+}
+
 function drawNote(
   ctx: CanvasRenderingContext2D,
   n: ParsedNote,
@@ -872,7 +911,12 @@ function drawNote(
   isChord: boolean,
   chordLabel: string | null,
   fretOverride: { string: number; fret: number } | null,
+  state: NoteState,
+  pxPerSec: number,
 ) {
+  // Both the strike moment and the held sustain render the shape white;
+  // the alpha fade applied by the caller takes care of the dimming.
+  const isFlash = state === "flash" || state === "sustaining";
   const renderString = fretOverride ? fretOverride.string : n.string;
   const renderFret = fretOverride ? fretOverride.fret : n.fret;
   if (renderString < 0 || renderString > 5) return;
@@ -886,9 +930,55 @@ function drawNote(
       : f.slideUnpitch && n.slideUnpitchTo != null
       ? n.slideUnpitchTo
       : null;
+  const hasBendCurve = !!(f.bend && n.bendPoints && n.bendPoints.length > 0);
+
+  // ----- bend curve (replaces the sustain bar when bendPoints are present).
+  // The curve traces the actual pitch trajectory: each bendPoint's `step`
+  // (whole-tones bent up) becomes vertical pixels above the string line. -----
+  if (hasBendCurve && sustainW > 1) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.globalAlpha *= 0.95;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    let lastStep = 0;
+    for (const bp of n.bendPoints!) {
+      const dxBp = (bp.time - n.time) * pxPerSec;
+      const cx = Math.min(x + dxBp, x + sustainW);
+      const cy = y - bp.step * BEND_PX_PER_STEP;
+      ctx.lineTo(cx, cy);
+      lastStep = bp.step;
+    }
+    // Hold the final bend value to the end of the sustain if the last
+    // bendPoint stops short of xEnd (common for "bend and hold").
+    const lastBp = n.bendPoints![n.bendPoints!.length - 1];
+    const lastDxBp = (lastBp.time - n.time) * pxPerSec;
+    if (lastDxBp < sustainW - 1) {
+      ctx.lineTo(x + sustainW, y - lastStep * BEND_PX_PER_STEP);
+    }
+    ctx.stroke();
+    // Tiny arrowhead at the peak of the bend so the rise is unambiguous.
+    const peakStep = Math.max(...n.bendPoints!.map((p) => p.step));
+    if (peakStep > 0) {
+      const peakBp = n.bendPoints!.find((p) => p.step === peakStep)!;
+      const peakX = Math.min(x + (peakBp.time - n.time) * pxPerSec, x + sustainW);
+      const peakY = y - peakStep * BEND_PX_PER_STEP;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(peakX, peakY - 4);
+      ctx.lineTo(peakX - 3, peakY + 1);
+      ctx.lineTo(peakX + 3, peakY + 1);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
 
   // ----- sustain styling (priority: tremolo > vibrato > palmMute > solid) -----
-  if (sustainW > 1) {
+  if (!hasBendCurve && sustainW > 1) {
     if (f.tremolo) {
       ctx.save();
       ctx.globalAlpha *= 0.75;
@@ -964,21 +1054,23 @@ function drawNote(
     ctx.restore();
   }
 
-  // ----- note shape -----
+  // ----- note shape — flashes solid white at the playhead -----
+  // Slightly larger radii give the bigger fret numerals a bit more breathing
+  // room without crowding the circle outline.
   const isHarmonic = f.harmonic || f.pinchHarmonic;
-  const r = isChord ? 13 : 11;
+  const r = isChord ? 14 : 12;
   if (isHarmonic) {
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(Math.PI / 4);
-    ctx.fillStyle = f.pinchHarmonic ? "#fff" : color;
+    ctx.fillStyle = isFlash ? "#fff" : f.pinchHarmonic ? "#fff" : color;
     ctx.fillRect(-r, -r, r * 2, r * 2);
-    ctx.strokeStyle = color;
+    ctx.strokeStyle = isFlash ? "#fff" : color;
     ctx.lineWidth = f.pinchHarmonic ? 2 : 1.5;
     ctx.strokeRect(-r, -r, r * 2, r * 2);
     ctx.restore();
   } else {
-    ctx.fillStyle = muted ? "#222" : color;
+    ctx.fillStyle = isFlash ? "#fff" : muted ? "#222" : color;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
@@ -990,26 +1082,36 @@ function drawNote(
       ctx.strokeStyle = "#fff";
       ctx.lineWidth = 1.5;
       ctx.stroke();
-    } else if (muted) {
+    } else if (muted && !isFlash) {
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
       ctx.stroke();
     }
   }
 
-  // ----- fret numeral with white halo for legibility on saturated colors -----
+  // ----- fret numeral. Universal high-contrast treatment:
+  //   on colored note circles → white digit + thick opaque black halo
+  //   on white (flash/sustain) circles → solid black digit, no halo
+  // The halo is what carries contrast on every string color (yellow, green,
+  // blue, purple…), so the digit pops regardless of the underlying hue.
   const fretText = muted ? "X" : String(renderFret);
-  ctx.font = `800 14px ${HIGHWAY_FONT}`;
+  ctx.font = `900 16px ${HIGHWAY_FONT}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  if (!muted) {
-    ctx.strokeStyle = "rgba(255,255,255,0.7)";
-    ctx.lineWidth = 1.4;
-    ctx.lineJoin = "round";
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  if (isFlash) {
+    // Black on white needs no halo — already maximum contrast.
+    ctx.fillStyle = "#000";
+    ctx.fillText(fretText, x, y + 1);
+  } else {
+    // Stroke first, fill on top — equivalent to SVG's paint-order: stroke fill.
+    ctx.strokeStyle = "rgba(0,0,0,0.95)";
+    ctx.lineWidth = 3;
     ctx.strokeText(fretText, x, y + 1);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(fretText, x, y + 1);
   }
-  ctx.fillStyle = muted ? "#ddd" : "#000";
-  ctx.fillText(fretText, x, y + 1);
 
   // ----- top label (technique > chord name) -----
   let topLabel: { text: string; color: string } | null = null;
@@ -1030,16 +1132,28 @@ function drawNote(
     ctx.restore();
   }
 
-  // ----- bend amount -----
+  // ----- bend amount label — anchored to the curve's peak so the label
+  // travels with the visual rise rather than floating above the original note.
   if (f.bend && n.bend > 0) {
     const v = n.bend;
     const bendStr =
       v === 0.5 ? "b½" : v === 1 ? "b1" : v === 1.5 ? "b1½" : v === 2 ? "b2" : `b${v.toFixed(1)}`;
+    let labelX = x + 14;
+    let labelY = y - 8;
+    if (hasBendCurve) {
+      const peakStep = Math.max(...n.bendPoints!.map((p) => p.step));
+      const peakBp = n.bendPoints!.find((p) => p.step === peakStep);
+      if (peakBp) {
+        const peakX = Math.min(x + (peakBp.time - n.time) * pxPerSec, x + sustainW);
+        labelX = peakX + 6;
+        labelY = y - peakStep * BEND_PX_PER_STEP - 3;
+      }
+    }
     ctx.font = `700 10px ${HIGHWAY_FONT}`;
     ctx.fillStyle = "#fc8";
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
-    ctx.fillText(bendStr, x + 14, y - 8);
+    ctx.fillText(bendStr, labelX, labelY);
   }
 }
 
@@ -1219,16 +1333,6 @@ function CanvasNoteHighway({
     if (!ctx) return;
     ctx.scale(dpr, dpr);
 
-    // Pre-build the gradient fills (independent of audio time).
-    const fadeLeftGrad = ctx.createLinearGradient(0, 0, playheadX - 4, 0);
-    fadeLeftGrad.addColorStop(0, "rgba(17,17,17,0.85)");
-    fadeLeftGrad.addColorStop(0.5, "rgba(17,17,17,0.75)");
-    fadeLeftGrad.addColorStop(0.85, "rgba(17,17,17,0.55)");
-    fadeLeftGrad.addColorStop(1, "rgba(17,17,17,0)");
-    const fadeRightGrad = ctx.createLinearGradient(playheadX + 4, 0, width - 4, 0);
-    fadeRightGrad.addColorStop(0, "rgba(17,17,17,0)");
-    fadeRightGrad.addColorStop(1, "rgba(17,17,17,0.45)");
-
     let raf = 0;
     const draw = () => {
       const t = audioRef.current?.currentTime ?? 0;
@@ -1246,6 +1350,8 @@ function CanvasNoteHighway({
         Math.round(playheadX + (time - t) * pxPerSec);
 
       // ----- Chord diagram band (greedy non-overlap, visible window only) -----
+      // Each diagram inherits the highlighting state of its anchor note —
+      // upcoming/flash/passed — so the band tracks the playhead crisply.
       const diagramWidth = 50;
       const diagramHeight = 56;
       let lastRight = -Infinity;
@@ -1258,17 +1364,22 @@ function CanvasNoteHighway({
         const cx = xForTime(n.time);
         const left = cx - diagramWidth / 2;
         if (left < lastRight + 6) continue;
+        ctx.save();
+        ctx.globalAlpha = highlightForX(cx, cx, playheadX).alpha;
         drawChordDiagram(ctx, left, 6, diagramWidth, diagramHeight, tpl, stringCount);
+        ctx.restore();
         lastRight = left + diagramWidth;
       }
 
-      // ----- Beat lines + measure numbers -----
+      // ----- Beat lines + measure numbers (state-aware alpha) -----
       for (let i = 0; i < beats.length; i++) {
         const b = beats[i];
         if (b.time > tMax) break;
         if (b.time < tMin) continue;
         const x = xForTime(b.time);
         const isDownbeat = b.measure >= 0 && b.beat === 0;
+        ctx.save();
+        ctx.globalAlpha = highlightForX(x, x, playheadX).alpha;
         ctx.strokeStyle = isDownbeat ? "#555" : "#262626";
         ctx.lineWidth = isDownbeat ? 1.4 : 1;
         if (!isDownbeat) ctx.setLineDash([2, 3]);
@@ -1284,9 +1395,14 @@ function CanvasNoteHighway({
           ctx.textBaseline = "alphabetic";
           ctx.fillText(`${b.measure + 1}`, x + 3, stringAreaTop - 8);
         }
+        ctx.restore();
       }
 
-      // ----- Notes (chord-expanded) -----
+      // ----- Notes (chord-expanded). Four-state highlighting:
+      //   upcoming   → 0.7α  (slightly dim, colored)
+      //   flash      → 1.0α  + white shape (the "strike" moment)
+      //   sustaining → fades 1.0α → 0.2α across the held duration (white shape)
+      //   passed     → 0.18α (very dim, colored)
       for (let i = 0; i < notes.length; i++) {
         const n = notes[i];
         if (n.time > tMax) break;
@@ -1294,34 +1410,53 @@ function CanvasNoteHighway({
         const x = xForTime(n.time);
         const xEnd = xForTime(n.time + n.sustain);
         const tpl = n.chordId >= 0 ? chords[n.chordId] : undefined;
+        const hl = highlightForX(x, xEnd, playheadX);
+
+        ctx.save();
+        ctx.globalAlpha = hl.alpha;
 
         if (!tpl) {
-          drawNote(ctx, n, x, xEnd, yForString(n.string), false, null, null);
-          continue;
+          drawNote(ctx, n, x, xEnd, yForString(n.string), false, null, null, hl.state, pxPerSec);
+        } else {
+          const stringsInChord: number[] = [];
+          for (let s = 0; s < 6; s++) if (tpl.frets[s] >= 0) stringsInChord.push(s);
+          if (stringsInChord.length === 0) {
+            drawNote(
+              ctx,
+              n,
+              x,
+              xEnd,
+              yForString(n.string),
+              true,
+              tpl.name || null,
+              null,
+              hl.state,
+              pxPerSec,
+            );
+          } else {
+            const topString = Math.max(...stringsInChord);
+            for (const s of stringsInChord) {
+              const label = s === topString ? tpl.name || "" : null;
+              drawNote(
+                ctx,
+                n,
+                x,
+                xEnd,
+                yForString(s),
+                true,
+                label,
+                { string: s, fret: tpl.frets[s] },
+                hl.state,
+                pxPerSec,
+              );
+            }
+          }
         }
-        const stringsInChord: number[] = [];
-        for (let s = 0; s < 6; s++) if (tpl.frets[s] >= 0) stringsInChord.push(s);
-        if (stringsInChord.length === 0) {
-          drawNote(ctx, n, x, xEnd, yForString(n.string), true, tpl.name || null, null);
-          continue;
-        }
-        const topString = Math.max(...stringsInChord);
-        for (const s of stringsInChord) {
-          const label = s === topString ? tpl.name || "" : null;
-          drawNote(
-            ctx,
-            n,
-            x,
-            xEnd,
-            yForString(s),
-            true,
-            label,
-            { string: s, fret: tpl.frets[s] },
-          );
-        }
+
+        ctx.restore();
       }
 
-      // ----- String lines (drawn over moving content, before fades) -----
+      // ----- String lines (always full brightness — they're orientation rails) -----
       ctx.lineWidth = 1;
       ctx.setLineDash([]);
       for (let i = 0; i < stringCount; i++) {
@@ -1333,18 +1468,7 @@ function CanvasNoteHighway({
         ctx.stroke();
       }
 
-      // ----- Dim / light-up gradients in screen space -----
-      ctx.fillStyle = fadeLeftGrad;
-      ctx.fillRect(0, 0, playheadX - 4, stringAreaBottom + 8);
-      ctx.fillStyle = fadeRightGrad;
-      ctx.fillRect(
-        playheadX + 4,
-        0,
-        Math.max(0, width - playheadX - 4),
-        stringAreaBottom + 8,
-      );
-
-      // ----- String labels (over fades so they stay readable) -----
+      // ----- String labels -----
       ctx.font = `bold 12px ${HIGHWAY_FONT}`;
       ctx.textAlign = "left";
       ctx.textBaseline = "alphabetic";
