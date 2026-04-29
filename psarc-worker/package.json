@@ -1,0 +1,13 @@
+{
+  "name": "psarc-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "commonjs",
+  "main": "extract.js",
+  "scripts": {
+    "postinstall": "node setup.js"
+  },
+  "dependencies": {
+    "psarcjs": "^1.3.2"
+  }
+}
