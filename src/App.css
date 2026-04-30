@@ -401,6 +401,41 @@ input[type="text"]:focus, select:focus {
   color: #888;
 }
 
+.view-toggle {
+  display: inline-flex;
+  margin-left: auto;
+  border: 1px solid #2a2a30;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #1a1a1d;
+}
+
+.view-toggle button {
+  background: transparent;
+  border: none;
+  color: #aaa;
+  padding: 6px 14px;
+  font-size: 12px;
+  border-radius: 0;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.view-toggle button + button {
+  border-left: 1px solid #2a2a30;
+}
+
+.view-toggle button:hover:not(.active) {
+  background: #232328;
+  color: #ddd;
+}
+
+.view-toggle button.active {
+  background: #4a90e2;
+  color: #fff;
+  font-weight: 600;
+}
+
 /* Transport */
 .transport {
   display: flex;

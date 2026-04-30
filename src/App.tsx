@@ -232,6 +232,10 @@ function App() {
   // Playback speed multiplier. Modern browsers preserve pitch automatically
   // (preservesPitch defaults to true) so 0.5×–1.5× stays musical.
   const [speed, setSpeed] = useState(1);
+  // Which highway view is active. "eof" is the horizontal scrolling tablature
+  // (defaults), "rocksmith" is the perspective fretboard with notes zooming
+  // toward the player.
+  const [viewMode, setViewMode] = useState<"eof" | "rocksmith">("eof");
 
   // ---- Bootstrap: load settings, then auto-scan saved folder if present.
   useEffect(() => {
@@ -469,6 +473,8 @@ function App() {
         setMaxLevel={setMaxLevel}
         speed={speed}
         setSpeed={setSpeed}
+        viewMode={viewMode}
+        setViewMode={setViewMode}
         onBack={backToLibrary}
         onTogglePlay={togglePlay}
         onSeek={seekTo}
@@ -618,6 +624,8 @@ function PlayerView(props: {
   setMaxLevel: (n: number | null) => void;
   speed: number;
   setSpeed: (s: number) => void;
+  viewMode: "eof" | "rocksmith";
+  setViewMode: (m: "eof" | "rocksmith") => void;
   onBack: () => void;
   onTogglePlay: () => void;
   onSeek: (t: number) => void;
@@ -646,6 +654,8 @@ function PlayerView(props: {
     setMaxLevel,
     speed,
     setSpeed,
+    viewMode,
+    setViewMode,
     onBack,
     onTogglePlay,
     onSeek,
@@ -736,6 +746,26 @@ function PlayerView(props: {
                 );
               })}
             </select>
+            <div className="view-toggle" role="tablist" aria-label="Highway view">
+              <button
+                type="button"
+                className={viewMode === "eof" ? "active" : ""}
+                onClick={() => setViewMode("eof")}
+                role="tab"
+                aria-selected={viewMode === "eof"}
+              >
+                EOF
+              </button>
+              <button
+                type="button"
+                className={viewMode === "rocksmith" ? "active" : ""}
+                onClick={() => setViewMode("rocksmith")}
+                role="tab"
+                aria-selected={viewMode === "rocksmith"}
+              >
+                Rocksmith
+              </button>
+            </div>
           </div>
 
           {audioUrl ? (
@@ -807,6 +837,7 @@ function PlayerView(props: {
 
           {sng?.info && (
             <ResponsiveNoteHighway
+              viewMode={viewMode}
               notes={notes}
               beats={beats}
               lookAhead={lookAhead}
@@ -823,6 +854,7 @@ function PlayerView(props: {
 }
 
 function ResponsiveNoteHighway(props: {
+  viewMode: "eof" | "rocksmith";
   notes: ParsedNote[];
   beats: ParsedBeat[];
   lookAhead: number;
@@ -847,9 +879,16 @@ function ResponsiveNoteHighway(props: {
     return () => ro.disconnect();
   }, []);
 
+  // Dispatch on viewMode. The two views share their core data (notes/beats/
+  // chords/tuning) but render the chart with very different conventions.
+  const { viewMode, ...rest } = props;
   return (
     <div className="highway-container" ref={containerRef}>
-      <CanvasNoteHighway width={width} {...props} />
+      {viewMode === "rocksmith" ? (
+        <CanvasRocksmithView width={width} {...rest} />
+      ) : (
+        <CanvasNoteHighway width={width} {...rest} />
+      )}
     </div>
   );
 }
@@ -1562,6 +1601,363 @@ function CanvasNoteHighway({
         borderRadius: 8,
         display: "block",
         cursor: "pointer",
+        width: "100%",
+        maxWidth: "100%",
+      }}
+    />
+  );
+}
+
+/**
+ * Rocksmith-style fretboard view. Camera looks down the neck from the
+ * player's perspective, so the fretboard renders as a trapezoid: wide near
+ * the bottom (close to the player, low frets on the left), narrow near the
+ * top (far away, high frets to the right but receding toward a vanishing
+ * point). Notes appear far back at their (fret, string) position, then
+ * zoom forward — growing in scale and brightness — until they reach the
+ * strum line at the bottom of the fretboard at their playable moment.
+ *
+ * Off-screen culling: only notes within `[currentTime, currentTime + lookAhead]`
+ * are visited per frame, plus a small post-strum window for the white flash
+ * + fade-out tail.
+ */
+function CanvasRocksmithView({
+  notes,
+  lookAhead,
+  chords,
+  width,
+  tuning,
+  audioRef,
+}: {
+  notes: ParsedNote[];
+  beats: ParsedBeat[];
+  lookAhead: number;
+  chords: ChordTemplate[];
+  width: number;
+  tuning: number[] | undefined;
+  audioRef: React.MutableRefObject<HTMLAudioElement | null>;
+  onSeek: (t: number) => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const height = 400;
+  const stringCount = stringCountForTuning(tuning);
+  const visibleFrets = 22;
+
+  // Trapezoid layout. The bottom edge is the "strum line" (near the player),
+  // the top edge is the far end of the fretboard (small, distant).
+  const fretboardBottom = height - 40; // leaves room for fret numbers
+  const fretboardTop = Math.floor(height * 0.22);
+  const fretboardBottomLeft = 24;
+  const fretboardBottomRight = width - 24;
+  // Top edge is centered and ~55% of the bottom width — this is what gives
+  // the perspective foreshortening.
+  const topInset = (fretboardBottomRight - fretboardBottomLeft) * 0.225;
+  const fretboardTopLeft = fretboardBottomLeft + topInset;
+  const fretboardTopRight = fretboardBottomRight - topInset;
+
+  // Strings on the strum line (bottom). Low E (s=0) at the bottom, high E at
+  // the top — same convention as the EOF view.
+  const stringSpacing = Math.min(18, (fretboardBottom - fretboardTop - 60) / Math.max(1, stringCount));
+  const stringsBottomBase = fretboardBottom - 14;
+
+  function fretXBottom(fret: number): number {
+    return fretboardBottomLeft + (fret / visibleFrets) * (fretboardBottomRight - fretboardBottomLeft);
+  }
+  function fretXTop(fret: number): number {
+    return fretboardTopLeft + (fret / visibleFrets) * (fretboardTopRight - fretboardTopLeft);
+  }
+  function stringYBottom(s: number): number {
+    return stringsBottomBase - s * stringSpacing;
+  }
+  // String y at the far end is squeezed toward the vertical center for
+  // perspective convergence.
+  function stringYTop(s: number): number {
+    const center = (fretboardTop + fretboardBottom) / 2 - 8;
+    const compress = stringSpacing * 0.35;
+    return center - (s - (stringCount - 1) / 2) * compress;
+  }
+
+  // Project a note at (fret, string) given approach progress 0..1.
+  // approach = 1 → at the strum line at full size
+  // approach = 0 → at the far end at smallest scale
+  function projectNote(fret: number, string: number, approach: number) {
+    const tx = fretXBottom(fret);
+    const ty = stringYBottom(string);
+    const fx = fretXTop(fret);
+    const fy = stringYTop(string);
+    return {
+      x: fx + (tx - fx) * approach,
+      y: fy + (ty - fy) * approach,
+      scale: 0.32 + 0.68 * approach,
+    };
+  }
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+
+    let raf = 0;
+    const draw = () => {
+      const t = audioRef.current?.currentTime ?? 0;
+
+      // ----- Background -----
+      ctx.fillStyle = "#08080c";
+      ctx.fillRect(0, 0, width, height);
+
+      // ----- Fretboard panel (trapezoid with depth gradient) -----
+      ctx.beginPath();
+      ctx.moveTo(fretboardTopLeft, fretboardTop);
+      ctx.lineTo(fretboardTopRight, fretboardTop);
+      ctx.lineTo(fretboardBottomRight, fretboardBottom);
+      ctx.lineTo(fretboardBottomLeft, fretboardBottom);
+      ctx.closePath();
+      const fbGrad = ctx.createLinearGradient(0, fretboardTop, 0, fretboardBottom);
+      fbGrad.addColorStop(0, "#13131a");
+      fbGrad.addColorStop(1, "#2c2c38");
+      ctx.fillStyle = fbGrad;
+      ctx.fill();
+
+      // ----- Frets (vertical-ish lines from top edge to bottom edge) -----
+      for (let f = 0; f <= visibleFrets; f++) {
+        const xT = fretXTop(f);
+        const xB = fretXBottom(f);
+        const isNut = f === 0;
+        ctx.strokeStyle = isNut ? "#e8e8ec" : "#3a3a48";
+        ctx.lineWidth = isNut ? 3 : 1;
+        ctx.beginPath();
+        ctx.moveTo(xT, fretboardTop);
+        ctx.lineTo(xB, fretboardBottom);
+        ctx.stroke();
+      }
+
+      // ----- Inlay markers (single dots and the 12-fret double dot) -----
+      const inlayY = (fretboardTop + fretboardBottom) / 2 + 8;
+      const inlayMidRatio = (inlayY - fretboardTop) / (fretboardBottom - fretboardTop);
+      const inlayXAt = (f: number) => {
+        const xT = (fretXTop(f - 1) + fretXTop(f)) / 2;
+        const xB = (fretXBottom(f - 1) + fretXBottom(f)) / 2;
+        return xT + (xB - xT) * inlayMidRatio;
+      };
+      ctx.fillStyle = "rgba(170, 170, 190, 0.35)";
+      for (const f of [3, 5, 7, 9, 15, 17, 19, 21]) {
+        ctx.beginPath();
+        ctx.arc(inlayXAt(f), inlayY, 4 + 1.4 * inlayMidRatio, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Double inlay at fret 12
+      const x12 = inlayXAt(12);
+      ctx.beginPath();
+      ctx.arc(x12, inlayY - 14, 4.5, 0, Math.PI * 2);
+      ctx.arc(x12, inlayY + 14, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // ----- Strings -----
+      // Each string is a single horizontal line at the front (strum-line)
+      // edge of the fretboard. The area above the strings is the perspective
+      // depth where notes approach from. A faint colored "rail" running up
+      // the trapezoid sides hints at the lane each string occupies in 3D.
+      for (let s = 0; s < stringCount; s++) {
+        const yB = stringYBottom(s);
+        const yT = stringYTop(s);
+        ctx.strokeStyle = STRING_COLORS[s];
+
+        // Faint perspective rail (a soft line from the back edge converging
+        // toward the front edge — gives depth without dominating).
+        ctx.globalAlpha = 0.18;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(fretboardTopLeft, yT);
+        ctx.lineTo(fretboardBottomLeft, yB);
+        ctx.moveTo(fretboardTopRight, yT);
+        ctx.lineTo(fretboardBottomRight, yB);
+        ctx.stroke();
+
+        // The actual string at the front edge — full color, prominent.
+        ctx.globalAlpha = 0.7;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(fretboardBottomLeft, yB);
+        ctx.lineTo(fretboardBottomRight, yB);
+        ctx.stroke();
+
+        ctx.globalAlpha = 1;
+      }
+
+      // ----- Strum line (bright dashed line at the bottom) -----
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(fretboardBottomLeft, fretboardBottom + 1);
+      ctx.lineTo(fretboardBottomRight, fretboardBottom + 1);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // ----- Fret numbers (every 2 frets to keep them readable) -----
+      ctx.font = `600 11px ${HIGHWAY_FONT}`;
+      ctx.fillStyle = "#888";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      for (let f = 1; f <= visibleFrets; f++) {
+        if (f % 2 !== 1 && f !== 12) continue; // odd frets + 12
+        const cx = (fretXBottom(f - 1) + fretXBottom(f)) / 2;
+        ctx.fillText(`${f}`, cx, fretboardBottom + 6);
+      }
+
+      // ----- Notes (chord-expanded, with approach animation) -----
+      // We iterate forward in time order; a small +0.3s tail past strum
+      // keeps the "flash" + fade visible briefly.
+      for (let i = 0; i < notes.length; i++) {
+        const n = notes[i];
+        const tRemain = n.time - t;
+        if (tRemain > lookAhead) break;
+        if (tRemain < -0.3) continue;
+        const tpl = n.chordId >= 0 ? chords[n.chordId] : undefined;
+
+        if (!tpl) {
+          drawRocksmithNote(ctx, n, n.fret, n.string, tRemain);
+          continue;
+        }
+        const stringsInChord: number[] = [];
+        for (let s = 0; s < 6; s++) if (tpl.frets[s] >= 0) stringsInChord.push(s);
+        if (stringsInChord.length === 0) {
+          drawRocksmithNote(ctx, n, n.fret, n.string, tRemain);
+          continue;
+        }
+        for (const s of stringsInChord) {
+          drawRocksmithNote(
+            ctx,
+            n,
+            tpl.frets[s],
+            s,
+            tRemain,
+            { chordName: s === Math.max(...stringsInChord) ? tpl.name || null : null },
+          );
+        }
+      }
+
+      raf = requestAnimationFrame(draw);
+    };
+
+    function drawRocksmithNote(
+      ctx: CanvasRenderingContext2D,
+      n: ParsedNote,
+      fret: number,
+      string: number,
+      tRemain: number,
+      opts?: { chordName?: string | null },
+    ) {
+      if (string < 0 || string >= stringCount) return;
+      if (fret < 0 || fret > visibleFrets) return;
+
+      const isPast = tRemain < 0;
+      // approach goes 0 (just appeared, far) → 1 (at strum line, full size).
+      // After the strum we briefly hold at 1 then fade out.
+      let approach: number;
+      let fadeOut = 1;
+      if (isPast) {
+        approach = 1;
+        fadeOut = Math.max(0, 1 - -tRemain / 0.3); // 0.3s fade
+      } else {
+        approach = Math.max(0, Math.min(1, 1 - tRemain / lookAhead));
+      }
+
+      const pos = projectNote(fret, string, approach);
+      const color = STRING_COLORS[string];
+      const f = n.flags;
+      const muted = f.fretHandMute || f.mute;
+      const isFlash = approach > 0.92 && !isPast;
+
+      ctx.save();
+      ctx.globalAlpha = fadeOut;
+
+      // Note body
+      const r = 16 * pos.scale;
+      ctx.fillStyle = isFlash ? "#fff" : muted ? "#222" : color;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = isFlash ? "rgba(255,255,255,1)" : "rgba(255,255,255,0.55)";
+      ctx.lineWidth = Math.max(1, 1.6 * pos.scale);
+      ctx.stroke();
+
+      // Fret numeral / X — same monospace + halo treatment as the EOF view.
+      if (pos.scale > 0.45) {
+        const fretText = muted ? "X" : String(fret);
+        const fontPx = Math.max(9, Math.round(17 * pos.scale));
+        ctx.font = `800 ${fontPx}px ${FRET_FONT}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        if (isFlash) {
+          ctx.fillStyle = "#000";
+          ctx.fillText(fretText, pos.x, pos.y + 1);
+        } else {
+          ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+          ctx.shadowBlur = 4 * pos.scale;
+          ctx.shadowOffsetY = 1;
+          ctx.strokeStyle = "rgba(0, 0, 0, 0.95)";
+          ctx.lineWidth = 3 * pos.scale;
+          ctx.strokeText(fretText, pos.x, pos.y + 1);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(fretText, pos.x, pos.y + 1);
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetY = 0;
+        }
+      }
+
+      // Chord name (only on the topmost string of a chord, scaled with depth)
+      if (opts?.chordName && pos.scale > 0.55) {
+        ctx.font = `600 ${Math.round(11 * pos.scale)}px ${HIGHWAY_FONT}`;
+        ctx.fillStyle = "#fff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(opts.chordName, pos.x, pos.y - r - 4);
+      }
+
+      ctx.restore();
+    }
+
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+    // yForString and projectNote close over layout consts derived from
+    // width/tuning, both already in deps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    notes,
+    chords,
+    width,
+    height,
+    tuning,
+    lookAhead,
+    audioRef,
+    stringCount,
+    fretboardBottom,
+    fretboardTop,
+    fretboardBottomLeft,
+    fretboardBottomRight,
+    fretboardTopLeft,
+    fretboardTopRight,
+    stringSpacing,
+    stringsBottomBase,
+  ]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      style={{
+        background: "#08080c",
+        borderRadius: 8,
+        display: "block",
         width: "100%",
         maxWidth: "100%",
       }}
