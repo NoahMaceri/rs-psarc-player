@@ -281,10 +281,20 @@ input[type="text"]:focus, select:focus {
 }
 
 /* ---- Player view ---- */
+/* Player view fills the viewport vertically so the highway can grow to use
+   all available space. Other elements (header / transport / etc.) take their
+   natural heights; .highway-container claims the remainder via flex: 1. */
+.app.player {
+  height: 100vh;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
 .player {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  height: 100%;
 }
 
 .player-header {
@@ -436,6 +446,139 @@ input[type="text"]:focus, select:focus {
   font-weight: 600;
 }
 
+.flip-toggle {
+  background: #1a1a1d;
+  border: 1px solid #2a2a30;
+  color: #aaa;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.flip-toggle.active {
+  background: #4a3a72;
+  border-color: #6a4a92;
+  color: #fff;
+}
+
+/* ---- Library: sort + favorites + playlists ---- */
+.library-sort {
+  font-size: 12px;
+  padding: 6px 10px;
+}
+
+.favorites-toggle {
+  background: #1a1a1d;
+  border: 1px solid #2a2a30;
+  color: #aaa;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.favorites-toggle.active {
+  background: #5a4220;
+  border-color: #8a6a30;
+  color: #fc8;
+  font-weight: 600;
+}
+
+/* Cards become a positioned container so the overlay buttons can sit on top
+   without affecting layout. The whole card is still clickable for opening. */
+.song-card {
+  position: relative;
+}
+
+.song-card-clickable {
+  cursor: pointer;
+}
+
+.song-card-overlay {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 4px;
+  z-index: 2;
+  opacity: 0.55;
+  transition: opacity 0.15s;
+}
+
+.song-card:hover .song-card-overlay {
+  opacity: 1;
+}
+
+.fav-btn,
+.playlist-add-btn {
+  background: rgba(20, 20, 24, 0.85);
+  border: 1px solid #2a2a30;
+  color: #ccc;
+  padding: 2px 8px;
+  font-size: 14px;
+  border-radius: 6px;
+  cursor: pointer;
+  line-height: 1.1;
+}
+
+.fav-btn:hover,
+.playlist-add-btn:hover {
+  border-color: #4a4a52;
+  color: #fff;
+}
+
+.fav-btn.active {
+  color: #fc8;
+  border-color: #8a6a30;
+}
+
+.playlist-add-menu {
+  position: relative;
+}
+
+.playlist-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  background: #1a1a1d;
+  border: 1px solid #3a3a42;
+  border-radius: 6px;
+  min-width: 160px;
+  max-height: 240px;
+  overflow-y: auto;
+  z-index: 5;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.playlist-popover-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: #ccc;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.playlist-popover-item:hover {
+  background: #2a2a30;
+}
+
+.playlist-popover-item .check {
+  display: inline-block;
+  width: 14px;
+  color: #6cc;
+}
+
+.playlist-popover-item.active {
+  color: #fff;
+}
+
+.song-last-played {
+  color: #6cc;
+}
+
 /* Transport */
 .transport {
   display: flex;
@@ -580,6 +723,15 @@ input[type="text"]:focus, select:focus {
 /* Highway */
 .highway-container {
   width: 100%;
+  /* Grow to fill remaining vertical space in the player flex column. The GP
+     view uses this height to decide how many systems to show; the EOF view
+     keeps its natural fixed canvas height and leaves the rest as a gutter. */
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /* tiny bottom padding so the canvas doesn't kiss the window edge */
+  padding-bottom: 8px;
 }
 
 .highway-container svg {

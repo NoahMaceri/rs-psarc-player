@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,8 +33,27 @@ struct DecodeResult {
 
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
+struct Playlist {
+    name: String,
+    keys: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase")]
 struct Settings {
     psarc_folder: Option<String>,
+    // Map of psarc_key → unix epoch seconds when the user last opened it.
+    // Older settings.json files don't have this so it gets a serde default.
+    #[serde(default)]
+    last_played: HashMap<String, f64>,
+    #[serde(default)]
+    favorites: Vec<String>,
+    #[serde(default)]
+    playlists: Vec<Playlist>,
+    // String-order flip for the highway views — false = low E at bottom
+    // (default tab convention), true = low E at top.
+    #[serde(default)]
+    string_flip: bool,
 }
 
 #[derive(serde::Serialize)]
