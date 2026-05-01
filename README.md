@@ -11,6 +11,7 @@ A desktop player for Rocksmith 2014 PSARC files — pick a folder, get a
 scrollable library of every song you own, then play any chart back with
 synchronized audio and a real-time tab highway.
 
+[![Release](https://img.shields.io/badge/release-1.0.0-2ea44f)]()
 [![Tauri](https://img.shields.io/badge/Tauri-2-FFC131?logo=tauri&logoColor=white)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-2021-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white)](https://react.dev/)
@@ -34,6 +35,35 @@ synchronized audio and a real-time tab highway.
 > React + Canvas2D stack — not a production application.
 
 ---
+
+## Screenshots
+
+**Library** — card grid with cover art, per-song arrangement pills, and
+filter / sort / playlist controls.
+
+![Library view](screenshots/song_selection.png)
+
+**EOF view** — horizontal-scrolling tab highway with karaoke-style
+lyrics, multi-arrangement overlay (lead guitar + bass shown stacked),
+chord diagrams, and Rocksmith-accurate string colors.
+
+![EOF horizontal-scroll highway](screenshots/eof_view.png)
+
+**GP view** — paginated Guitar-Pro-style tab notation, one row per N
+measures, with section headers, chord names, and karaoke lyrics above
+each row.
+
+![Guitar-Pro paginated view](screenshots/gp_view.png)
+
+**Favorites** — heart any song; the toolbar's *Favorites* toggle
+filters the library down to just the starred ones.
+
+![Favorites filter](screenshots/favorites.png)
+
+**Playlists** — group songs into named playlists and switch between
+them from the toolbar.
+
+![Playlists](screenshots/playlists.png)
 
 ## Features
 
@@ -170,18 +200,30 @@ you'll find a `.msi` and a `.nsis` installer under
 binaries and the Node worker (with its `node_modules/`) as Tauri
 resources, so end users only need a system Node.js install on `PATH`.
 
-## Version history
+## Releases
 
-The project was built in roughly seven sittings:
+### 1.0.0 — first stable release
 
-| # | Commit    | Theme                                           |
-|---|-----------|-------------------------------------------------|
-| 1 | Initial   | Tauri + React + Node-worker + vgmstream scaffold |
-| 2 | v1        | First end-to-end playback (library + extract + decode + transport) |
-| 3 | Canvas2D  | Replaced an SVG-based highway with hand-drawn Canvas2D + rAF |
-| 4 | Bends     | Bend curves, sustain bars, four-state note highlighting, icon refresh |
-| 5 | Numerals  | Fret-numeral readability pass (monospace digits, drop-shadow) |
-| 6 | RS view   | Added the second highway view (perspective Rocksmith-style) |
-| 7 | QOL       | Modularized App.tsx, favorites + playlists, RS color palette, string flip, more zooms |
+Everything in the [Features](#features) section is in this release. The
+public surface and storage format are now versioned; future updates
+keep settings.json compatible.
 
-(Run `git log --oneline` to see the full commit messages.)
+**What's in 1.0**
+
+- Full PSARC library scan + per-song extraction (vgmstream-decoded
+  audio, parsed SNG charts).
+- Two highway views: the EOF horizontal-scroll tab highway and the GP
+  paginated Guitar-Pro-style view, each with its own zoom calibration.
+- Multi-arrangement overlay in EOF (e.g. guitar + bass simultaneously,
+  each in its own band).
+- Karaoke-style lyrics above the staff in both views, sourced from the
+  vocals SNG and shown regardless of which arrangement is selected.
+- Favorites + named playlists, last-played sort.
+- Persisted settings: PSARC folder, view mode, zoom, string-flip,
+  favorites, playlists, last-played timestamps.
+- Dedicated Settings page; first-boot welcome flow.
+- Windows installers (`.msi` + NSIS `.exe`) via `npm run build:app`.
+
+**Earlier development history** (before 1.0 was tagged) lives in
+`git log` — the tree was built up across roughly eight focused
+sittings, each captured as its own commit.
