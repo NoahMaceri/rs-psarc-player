@@ -479,8 +479,10 @@ export function CanvasNoteHighway({
   // Each view then multiplies by its own "1×-feels-right" anchor so the
   // same dropdown setting renders both views at a comfortable density.
   // EOF wants a wide lookahead window (lots of music visible at once),
-  // so its anchor is well below 1.0.
-  const EOF_ZOOM_ANCHOR = 0.125;
+  // so its anchor is well below 1.0. At 1× this gives ≈ 16 s of music
+  // visible across the canvas — comfortable density without notes
+  // bunching up.
+  const EOF_ZOOM_ANCHOR = 0.25;
   const scale = clampScale(viewScale) * EOF_ZOOM_ANCHOR;
   // For a single layer we keep the historical 400px height (with a gutter
   // when the container is taller) so single-arrangement playback feels the
