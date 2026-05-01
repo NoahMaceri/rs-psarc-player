@@ -54,6 +54,20 @@ struct Settings {
     // (default tab convention), true = low E at top.
     #[serde(default)]
     string_flip: bool,
+    // Persisted highway view + zoom — both written back from the player UI
+    // so the user's last-used display preferences survive across restarts.
+    // Stored as opaque strings/numbers; the frontend validates them on load.
+    #[serde(default = "default_view_mode")]
+    view_mode: String,
+    #[serde(default = "default_view_scale")]
+    view_scale: f64,
+}
+
+fn default_view_mode() -> String {
+    "eof".to_string()
+}
+fn default_view_scale() -> f64 {
+    1.0
 }
 
 #[derive(serde::Serialize)]

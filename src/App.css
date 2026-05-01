@@ -45,22 +45,6 @@ html, body, #root {
   color: #fff;
 }
 
-.folder-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  min-width: 280px;
-  flex-wrap: wrap;
-}
-
-.folder-label {
-  font-size: 12px;
-  color: #888;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-
 .folder-path {
   flex: 1;
   min-width: 100px;
@@ -73,6 +57,13 @@ html, body, #root {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 /* ---- Buttons / inputs ---- */
@@ -266,6 +257,46 @@ input[type="text"]:focus, select:focus {
   text-align: center;
   color: #777;
   font-size: 14px;
+}
+
+/* First-boot welcome — bigger and friendlier than the regular .empty,
+   with a primary action button so the user can dive straight in without
+   needing to find the Settings page. */
+.empty.first-boot {
+  padding: 80px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.empty.first-boot h2 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+  color: #fff;
+  letter-spacing: 0.3px;
+}
+
+.empty.first-boot p {
+  margin: 0;
+  max-width: 460px;
+  color: #aaa;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+button.primary {
+  background: #4a90e2;
+  border-color: #4a90e2;
+  color: #fff;
+  font-weight: 600;
+  padding: 8px 18px;
+}
+
+button.primary:hover:not(:disabled) {
+  background: #5aa0f0;
+  border-color: #5aa0f0;
 }
 
 .error-box {
@@ -777,3 +808,112 @@ input[type="text"]:focus, select:focus {
   max-width: 100%;
 }
 
+/* ---- Settings page ---- */
+.app.settings-page {
+  max-width: 760px;
+  margin: 0 auto;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #25252c;
+  margin-bottom: 20px;
+}
+
+.settings-header h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: #fff;
+  letter-spacing: 0.3px;
+}
+
+.settings-section {
+  margin-bottom: 28px;
+}
+
+.settings-section h2 {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #888;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+
+.settings-row {
+  background: #15151a;
+  border: 1px solid #25252c;
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-row > label {
+  font-size: 13px;
+  color: #d8d8de;
+  font-weight: 500;
+}
+
+.settings-row-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.settings-row-control .folder-path {
+  flex: 1;
+  min-width: 200px;
+}
+
+.settings-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-radio-group .radio {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #c8c8d0;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 4px;
+  user-select: none;
+  transition: background 0.12s;
+}
+
+.settings-radio-group .radio:hover {
+  background: #1c1c22;
+  color: #fff;
+}
+
+.settings-radio-group .radio input[type="radio"] {
+  margin: 0;
+  accent-color: #4a90e2;
+  cursor: pointer;
+}
+
+.settings-hint {
+  margin: 0;
+  font-size: 11px;
+  color: #777;
+  line-height: 1.4;
+}
+
+.settings-hint code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  background: #1c1c22;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+}

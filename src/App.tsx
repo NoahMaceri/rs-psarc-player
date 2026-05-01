@@ -21,6 +21,7 @@ import "./App.css";
 
 import { LibraryGrid } from "./components/LibraryGrid";
 import { PlayerView } from "./components/PlayerView";
+import { SettingsView } from "./components/SettingsView";
 import { DEFAULT_SETTINGS, normalizeSettings } from "./settings";
 import type {
   DecodeResult,
@@ -54,6 +55,10 @@ function App() {
   } | null>(null);
   const [filter, setFilter] = useState("");
   const [globalError, setGlobalError] = useState<string | null>(null);
+  // Top-level routing flag for the dedicated settings page. The library and
+  // player are mutually exclusive (player takes over when a song is selected);
+  // settings is a third state shown over the library when toggled.
+  const [showSettings, setShowSettings] = useState(false);
 
   // ---- Player state (only meaningful when an entry is selected) ----
   const [selected, setSelected] = useState<LibraryEntry | null>(null);
@@ -81,12 +86,13 @@ function App() {
   // Playback speed multiplier. Modern browsers preserve pitch automatically
   // (preservesPitch defaults to true) so 0.5×–1.5× stays musical.
   const [speed, setSpeed] = useState(1);
-  // Highway-view selector — EOF (horizontal scrolling) or GP (paginated tab).
-  const [viewMode, setViewMode] = useState<ViewMode>("eof");
-  // View scale — bigger value zooms in (fewer measures per row in GP, smaller
-  // lookahead window in EOF). Smaller value zooms out (more music visible at
-  // once). Applies to whichever view is currently active.
-  const [viewScale, setViewScale] = useState(1);
+  // viewMode + viewScale live in `settings` rather than separate useState so
+  // they survive across restarts. Setters below funnel through setSettings,
+  // which is debounced-saved to disk by the bootstrap effect.
+  // (Player toggles the view / zoom in-session; that toggle writes back here
+  // and the user's last pick is what they get on next launch.)
+  const viewMode: ViewMode = settings.viewMode;
+  const viewScale: number = settings.viewScale;
 
   // ---- Bootstrap: load settings, then auto-scan saved folder if present.
   useEffect(() => {
@@ -234,6 +240,14 @@ function App() {
 
   function setStringFlip(flipped: boolean) {
     setSettings((prev) => ({ ...prev, stringFlip: flipped }));
+  }
+
+  function setViewMode(m: ViewMode) {
+    setSettings((prev) => ({ ...prev, viewMode: m }));
+  }
+
+  function setViewScale(s: number) {
+    setSettings((prev) => ({ ...prev, viewScale: s }));
   }
 
   // ---- Player: load song
@@ -478,6 +492,17 @@ function App() {
 
   // ---- Render ----
 
+  if (showSettings) {
+    return (
+      <SettingsView
+        settings={settings}
+        onSettingsChange={(next) => setSettings(next)}
+        onChooseFolder={chooseFolder}
+        onBack={() => setShowSettings(false)}
+      />
+    );
+  }
+
   if (selected) {
     return (
       <PlayerView
@@ -525,16 +550,12 @@ function App() {
     <main className="app">
       <header className="app-header">
         <h1>PSARC Player</h1>
-        <div className="folder-bar">
-          <span className="folder-label">Library:</span>
-          <code className="folder-path" title={settings.psarcFolder ?? "(not set)"}>
-            {settings.psarcFolder ?? "(not set)"}
-          </code>
-          <button onClick={chooseFolder}>
-            {settings.psarcFolder ? "Change…" : "Choose folder…"}
-          </button>
+        <div className="header-actions">
           <button onClick={rescan} disabled={!settings.psarcFolder || scanning}>
             {scanning ? "Scanning…" : "Rescan"}
+          </button>
+          <button onClick={() => setShowSettings(true)} title="Open settings">
+            ⚙ Settings
           </button>
         </div>
       </header>
@@ -563,10 +584,15 @@ function App() {
       )}
 
       {!settings.psarcFolder ? (
-        <div className="empty">
+        <div className="empty first-boot">
+          <h2>Welcome to PSARC Player</h2>
           <p>
-            Choose a folder containing your Rocksmith 2014 PSARC files to get started.
+            Choose a folder containing your Rocksmith 2014 PSARC files to get
+            started. You can change it later from Settings.
           </p>
+          <button className="primary" onClick={chooseFolder}>
+            Choose folder…
+          </button>
         </div>
       ) : scanning && library.length === 0 ? (
         <div className="empty">

@@ -179,6 +179,12 @@ export type Settings = {
   favorites: string[];
   playlists: Playlist[];
   stringFlip: boolean;
+  /** Persisted last-used highway view. The player still has an in-session
+   *  toggle; toggling it updates this so the choice sticks across restarts. */
+  viewMode: ViewMode;
+  /** Persisted last-used zoom level. Same model as viewMode — the player's
+   *  zoom dropdown writes back here so the user's pick survives restart. */
+  viewScale: number;
 };
 
 export type ViewMode = "eof" | "gp";
