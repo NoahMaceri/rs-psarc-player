@@ -50,7 +50,7 @@ function ensureBinaryParser() {
   log(`copied dist/ into ${distDir}`);
 }
 
-const STUB = `// Stubbed for psarc-player POC: we don't use any image-processing functions.
+const STUB = `// Stubbed for rs-psarc-player POC: we don't use any image-processing functions.
 // psarcjs only imports this for album-art DDS work, which we skip.
 function notImplemented(name) {
   return function () {
@@ -82,7 +82,7 @@ function ensureImagemagickStub() {
     return;
   }
   const current = fs.readFileSync(idx, "utf8");
-  if (current.includes("Stubbed for psarc-player POC")) {
+  if (current.includes("Stubbed for rs-psarc-player POC")) {
     log("imagemagick-native already stubbed");
     return;
   }

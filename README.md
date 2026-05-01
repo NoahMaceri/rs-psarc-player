@@ -1,10 +1,10 @@
 ```
- ____  ____    _    ____   ____   ____  _
-|  _ \/ ___|  / \  |  _ \ / ___| |  _ \| | __ _ _   _  ___ _ __
-| |_) \___ \ / _ \ | |_) | |     | |_) | |/ _` | | | |/ _ \ '__|
-|  __/ ___) / ___ \|  _ <| |___  |  __/| | (_| | |_| |  __/ |
-|_|   |____/_/   \_\_| \_\\____| |_|   |_|\__,_|\__, |\___|_|
-                                                |___/
+ ____  ____    ____  ____    _    ____   ____   ____  _
+|  _ \/ ___|  |  _ \/ ___|  / \  |  _ \ / ___| |  _ \| | __ _ _   _  ___ _ __
+| |_) \___ \  | |_) \___ \ / _ \ | |_) | |     | |_) | |/ _` | | | |/ _ \ '__|
+|  _ < ___) | |  __/ ___) / ___ \|  _ <| |___  |  __/| | (_| | |_| |  __/ |
+|_| \_\____/  |_|   |____/_/   \_\_| \_\\____| |_|   |_|\__,_|\__, |\___|_|
+                                                              |___/
 ```
 
 A desktop player for Rocksmith 2014 PSARC files — pick a folder, get a
@@ -73,7 +73,7 @@ synchronized audio and a real-time tab highway.
 ## Project layout
 
 ```
-psarc-player/
+rs-psarc-player/
 ├── src/                            React + TypeScript frontend
 │   ├── App.tsx                     Top-level orchestrator (state, scan, persistence)
 │   ├── App.css                     All app styles

@@ -2931,24 +2931,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "psarc-player"
-version = "0.1.0"
-dependencies = [
- "ddsfile",
- "hex",
- "image",
- "image_dds",
- "serde",
- "serde_json",
- "sha2",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-fs",
- "tauri-plugin-opener",
-]
-
-[[package]]
 name = "pxfm"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3196,6 +3178,24 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "rs-psarc-player"
+version = "0.1.0"
+dependencies = [
+ "ddsfile",
+ "hex",
+ "image",
+ "image_dds",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-fs",
+ "tauri-plugin-opener",
 ]
 
 [[package]]

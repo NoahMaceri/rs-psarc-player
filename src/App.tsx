@@ -549,7 +549,7 @@ function App() {
   return (
     <main className="app">
       <header className="app-header">
-        <h1>PSARC Player</h1>
+        <h1>RS PSARC Player</h1>
         <div className="header-actions">
           <button onClick={rescan} disabled={!settings.psarcFolder || scanning}>
             {scanning ? "Scanning…" : "Rescan"}
@@ -585,7 +585,7 @@ function App() {
 
       {!settings.psarcFolder ? (
         <div className="empty first-boot">
-          <h2>Welcome to PSARC Player</h2>
+          <h2>Welcome to RS PSARC Player</h2>
           <p>
             Choose a folder containing your Rocksmith 2014 PSARC files to get
             started. You can change it later from Settings.
