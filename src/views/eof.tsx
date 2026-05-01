@@ -21,6 +21,7 @@ import type {
   HighwayLayer,
   ParsedBeat,
   ParsedNote,
+  Vocal,
 } from "../types";
 import { clampScale, noteForString, stringCountForTuning } from "../utils";
 
@@ -442,9 +443,15 @@ function drawChordDiagram(
  * legend are shared. Beat lines span all bands. Each layer carries its
  * own tuning/string-count, so a 6-string guitar and 4-string bass can sit
  * comfortably in the same highway.
+ *
+ * Lyrics: when the song has a vocals arrangement, syllables scroll along
+ * a band above the chord diagrams with karaoke-style highlighting (dim
+ * grey upcoming, white active, medium grey passed) — exactly mirroring
+ * Rocksmith's vocal display.
  */
 export function CanvasNoteHighway({
   layers,
+  vocals,
   beats,
   lookAhead,
   width,
@@ -455,6 +462,7 @@ export function CanvasNoteHighway({
   onSeek,
 }: {
   layers: HighwayLayer[];
+  vocals: Vocal[];
   beats: ParsedBeat[];
   lookAhead: number;
   width: number;
@@ -466,15 +474,28 @@ export function CanvasNoteHighway({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const scale = clampScale(viewScale);
+  // Per-view zoom calibration. The user-facing dropdown is shared across
+  // both views and uses 0.25× / 0.5× / 1× / 1.5× / 2× as common options.
+  // Each view then multiplies by its own "1×-feels-right" anchor so the
+  // same dropdown setting renders both views at a comfortable density.
+  // EOF wants a wide lookahead window (lots of music visible at once),
+  // so its anchor is well below 1.0.
+  const EOF_ZOOM_ANCHOR = 0.125;
+  const scale = clampScale(viewScale) * EOF_ZOOM_ANCHOR;
   // For a single layer we keep the historical 400px height (with a gutter
   // when the container is taller) so single-arrangement playback feels the
   // same as before. Multi-layer claims the full available container height.
   const N = Math.max(1, layers.length);
-  const height = N === 1 ? Math.min(heightProp, 400) : Math.max(360, heightProp);
+  const hasLyrics = vocals.length > 0;
+  const baseH = hasLyrics ? 432 : 400;
+  const height = N === 1 ? Math.min(heightProp, baseH) : Math.max(360, heightProp);
   const playheadX = Math.max(80, Math.min(Math.floor(width / 4), width - 120));
   const xRangeEnd = width - 30;
-  const TOP_RESERVE = 80;     // chord diagrams + measure numbers
+  // Lyrics band sits above the chord-diagram band (when present). Together
+  // they form the top reserve before the string layers begin.
+  const LYRICS_RESERVE = hasLyrics ? 30 : 0;
+  const CHORD_RESERVE = 80;
+  const TOP_RESERVE = LYRICS_RESERVE + CHORD_RESERVE;
   const BOTTOM_RESERVE = 26;  // legend
   const LAYER_GAP = N > 1 ? 18 : 0;
   // Bigger scale = smaller effective lookahead = more pixels per second of
@@ -547,11 +568,55 @@ export function CanvasNoteHighway({
       const xForTime = (time: number) =>
         Math.round(playheadX + (time - t) * pxPerSec);
 
+      // ----- Lyrics band (karaoke-style highlight) ------------------------
+      // Each syllable is anchored at its start time; the active syllable
+      // (one whose [time, time+length) brackets the playhead) renders white,
+      // upcoming dim grey, passed medium grey. A trailing "+" on a syllable
+      // is a Rocksmith join marker — not part of the lyric — so we strip it.
+      if (hasLyrics) {
+        const lyricBaselineY = LYRICS_RESERVE - 8;
+        ctx.font = `600 14px ${HIGHWAY_FONT}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        for (let i = 0; i < vocals.length; i++) {
+          const v = vocals[i];
+          if (v.time > tMax) break;
+          if (v.time + v.length < tMin) continue;
+          const text = v.lyric.endsWith("+") ? v.lyric.slice(0, -1) : v.lyric;
+          if (!text) continue;
+          const x = xForTime(v.time);
+          // Karaoke state machine
+          const isActive = t >= v.time && t < v.time + Math.max(v.length, 0.05);
+          const isPassed = t >= v.time + v.length;
+          if (isActive) {
+            ctx.save();
+            // Active syllable: white with a subtle glow that pops against
+            // the dark background.
+            ctx.shadowColor = "rgba(255, 255, 255, 0.45)";
+            ctx.shadowBlur = 6;
+            ctx.fillStyle = "#fff";
+            ctx.fillText(text, x, lyricBaselineY);
+            ctx.restore();
+          } else {
+            ctx.fillStyle = isPassed ? "#7a7a82" : "#4a4a52";
+            ctx.fillText(text, x, lyricBaselineY);
+          }
+        }
+        // Thin separator under the lyrics band so it reads as its own row
+        ctx.strokeStyle = "#1f1f24";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, LYRICS_RESERVE - 1);
+        ctx.lineTo(width, LYRICS_RESERVE - 1);
+        ctx.stroke();
+      }
+
       // ----- Chord diagram band (primary layer only, greedy non-overlap) ---
       if (layout.length > 0) {
         const primary = layout[0];
         const diagramWidth = 50;
         const diagramHeight = 56;
+        const diagramTopY = LYRICS_RESERVE + 6;
         let lastRight = -Infinity;
         const pNotes = primary.layer.notes;
         const pChords = primary.layer.chords;
@@ -566,7 +631,7 @@ export function CanvasNoteHighway({
           if (left < lastRight + 6) continue;
           ctx.save();
           ctx.globalAlpha = highlightForX(cx, cx, playheadX).alpha;
-          drawChordDiagram(ctx, left, 6, diagramWidth, diagramHeight, tpl, primary.stringCount);
+          drawChordDiagram(ctx, left, diagramTopY, diagramWidth, diagramHeight, tpl, primary.stringCount);
           ctx.restore();
           lastRight = left + diagramWidth;
         }
@@ -710,7 +775,8 @@ export function CanvasNoteHighway({
     // memoization of `layout` itself.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    layers, beats, width, height, lookAhead, effectiveLookAhead, audioRef,
+    layers, vocals, hasLyrics, LYRICS_RESERVE,
+    beats, width, height, lookAhead, effectiveLookAhead, audioRef,
     playheadX, pxPerSec, leftWindow, stringFlip, bandHeight,
     overallTop, overallBottom,
   ]);

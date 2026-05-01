@@ -149,6 +149,15 @@ function extractSongInfo(sngParsed) {
     frets: c.frets,
     fingers: c.fingers,
   }));
+  // Vocals SNGs carry one entry per syllable: time + length + a (≤48 char)
+  // utf-8 string. Instrument SNGs have an empty vocals[] array. Rocksmith
+  // convention: a `+` suffix on a syllable joins it to the next one with
+  // no space; otherwise a space follows.
+  const vocals = (sngParsed.vocals || []).map((v) => ({
+    time: v.time,
+    length: v.length,
+    lyric: typeof v.lyrics === "string" ? v.lyrics : "",
+  }));
 
   return {
     songLength: meta.songLength,
@@ -163,11 +172,13 @@ function extractSongInfo(sngParsed) {
     phraseCount: (sngParsed.phrases || []).length,
     chordTemplateCount: chordTemplates.length,
     noteCount: notes.length,
+    vocalCount: vocals.length,
     notes,
     beats,
     sections,
     phraseIterations,
     chordTemplates,
+    vocals,
   };
 }
 

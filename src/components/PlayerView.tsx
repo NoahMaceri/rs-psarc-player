@@ -15,6 +15,7 @@ import type {
   ParsedSection,
   Sng,
   ViewMode,
+  Vocal,
 } from "../types";
 import { fmtDuration, tuningLabel } from "../utils";
 import { CanvasNoteHighway } from "../views/eof";
@@ -29,6 +30,9 @@ export function PlayerView(props: {
   /** Highway layers: index 0 is the primary (selected) arrangement;
    *  indices 1..N are extras the user has toggled on (EOF mode only). */
   layers: HighwayLayer[];
+  /** Karaoke syllables, sourced from whichever SNG carries vocals.
+   *  Empty when the song has no vocals arrangement. */
+  vocals: Vocal[];
   beats: ParsedBeat[];
   sections: ParsedSection[];
   currentTime: number;
@@ -61,7 +65,7 @@ export function PlayerView(props: {
   onEnded: () => void;
 }) {
   const {
-    entry, result, busy, audioUrl, sng, layers, beats, sections,
+    entry, result, busy, audioUrl, sng, layers, vocals, beats, sections,
     currentTime, duration, playing, lookAhead, currentSection,
     selectedSngIdx, setSelectedSngIdx,
     extraSngIndices, setExtraSngIndices,
@@ -141,6 +145,12 @@ export function PlayerView(props: {
               onChange={(e) => setSelectedSngIdx(Number(e.target.value))}
             >
               {result.parsed.sngs.map((s, i) => {
+                // Hide vocals SNGs from the picker — lyrics are surfaced
+                // above the staff regardless of selection, so picking the
+                // vocals arrangement here would just give the user a blank
+                // highway. (Showlights and any other non-instrument SNGs
+                // are already filtered out at the worker level.)
+                if ((s.info?.vocalCount ?? 0) > 0) return null;
                 const label = s.displayName || s.path.split("/").pop() || `Arrangement ${i + 1}`;
                 const detail = s.error
                   ? "(failed to load)"
@@ -278,7 +288,7 @@ export function PlayerView(props: {
               onChange={(e) => setViewScale(Number(e.target.value))}
               title="View zoom"
             >
-              {[0.125, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((s) => (
+              {[0.25, 0.5, 1, 1.5, 2].map((s) => (
                 <option key={s} value={s}>{s}× zoom</option>
               ))}
             </select>
@@ -312,6 +322,7 @@ export function PlayerView(props: {
               viewScale={viewScale}
               stringFlip={stringFlip}
               layers={layers}
+              vocals={vocals}
               beats={beats}
               sections={sections}
               lookAhead={lookAhead}
@@ -339,6 +350,7 @@ function ResponsiveNoteHighway(props: {
   viewScale: number;
   stringFlip: boolean;
   layers: HighwayLayer[];
+  vocals: Vocal[];
   beats: ParsedBeat[];
   sections: ParsedSection[];
   lookAhead: number;
@@ -365,7 +377,7 @@ function ResponsiveNoteHighway(props: {
   }, []);
 
   const {
-    viewMode, viewScale, stringFlip, layers, beats, sections, lookAhead,
+    viewMode, viewScale, stringFlip, layers, vocals, beats, sections, lookAhead,
     audioRef, onSeek,
   } = props;
   const primary = layers[0];
@@ -379,6 +391,7 @@ function ResponsiveNoteHighway(props: {
             viewScale={viewScale}
             stringFlip={stringFlip}
             notes={primary.notes}
+            vocals={vocals}
             beats={beats}
             sections={sections}
             lookAhead={lookAhead}
@@ -395,6 +408,7 @@ function ResponsiveNoteHighway(props: {
           viewScale={viewScale}
           stringFlip={stringFlip}
           layers={layers}
+          vocals={vocals}
           beats={beats}
           lookAhead={lookAhead}
           audioRef={audioRef}

@@ -30,6 +30,7 @@ import type {
   ParsedNote,
   Settings,
   ViewMode,
+  Vocal,
 } from "./types";
 
 function App() {
@@ -250,8 +251,12 @@ function App() {
     try {
       const r = await invoke<ExtractResult>("extract_psarc", { psarcPath: entry.psarcPath });
       setResult(r);
-      // Default to the first arrangement that actually parsed (ignore errored).
-      const firstOk = r.parsed.sngs.findIndex((s) => !s.error && s.info);
+      // Default to the first instrument arrangement that actually parsed
+      // (ignore errored SNGs and vocals — vocals are surfaced as lyrics
+      // above the staff regardless of selection).
+      const firstOk = r.parsed.sngs.findIndex(
+        (s) => !s.error && s.info && (s.info.vocalCount ?? 0) === 0,
+      );
       setSelectedSngIdx(firstOk >= 0 ? firstOk : 0);
       if (r.parsed.audio.main) {
         const wemAbs = `${r.out_dir}\\${r.parsed.audio.main.replace(/\//g, "\\")}`;
@@ -367,6 +372,19 @@ function App() {
     return out;
   }, [sng, allNotes, result, extraSngIndices, maxLevel]);
 
+  // Lyrics live in their own SNG (typically *_vocals.sng). They're shown
+  // regardless of which arrangement is selected, so we sweep every parsed
+  // SNG and grab vocals from whichever one carries them.
+  const vocals = useMemo<Vocal[]>(() => {
+    if (!result) return [];
+    for (const s of result.parsed.sngs) {
+      if (s.info && s.info.vocals && s.info.vocals.length > 0) {
+        return s.info.vocals;
+      }
+    }
+    return [];
+  }, [result]);
+
   function togglePlay() {
     const a = audioRef.current;
     if (!a) return;
@@ -469,6 +487,7 @@ function App() {
         audioUrl={audioUrl}
         sng={sng}
         layers={layers}
+        vocals={vocals}
         beats={allBeats}
         sections={allSections}
         currentTime={currentTime}

@@ -67,6 +67,17 @@ export type ChordTemplate = {
   fingers: number[];
 };
 
+/**
+ * One karaoke syllable. `time` and `length` are in seconds; `lyric` is
+ * the syllable text (≤48 chars). Per Rocksmith convention, a trailing
+ * `+` means "no space after" — the next lyric joins onto this one.
+ */
+export type Vocal = {
+  time: number;
+  length: number;
+  lyric: string;
+};
+
 export type SngInfo = {
   songLength: number;
   startBeatTime: number;
@@ -80,10 +91,12 @@ export type SngInfo = {
   phraseCount: number;
   chordTemplateCount: number;
   noteCount: number;
+  vocalCount: number;
   notes: ParsedNote[];
   beats: ParsedBeat[];
   sections: ParsedSection[];
   chordTemplates: ChordTemplate[];
+  vocals: Vocal[];
 };
 
 export type Sng = {

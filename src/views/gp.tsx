@@ -19,11 +19,13 @@ import type {
   ParsedBeat,
   ParsedNote,
   ParsedSection,
+  Vocal,
 } from "../types";
 import { clampScale, noteForString, stringCountForTuning } from "../utils";
 
 export function CanvasGuitarProView({
   notes,
+  vocals,
   beats,
   sections,
   chords,
@@ -36,6 +38,7 @@ export function CanvasGuitarProView({
   onSeek,
 }: {
   notes: ParsedNote[];
+  vocals: Vocal[];
   beats: ParsedBeat[];
   sections: ParsedSection[];
   lookAhead: number;
@@ -51,18 +54,30 @@ export function CanvasGuitarProView({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const stringCount = stringCountForTuning(tuning);
-  const scale = clampScale(viewScale);
+  // Per-view zoom calibration. The user-facing dropdown is shared across
+  // both views and uses 0.25× / 0.5× / 1× / 1.5× / 2× as common options.
+  // Each view then multiplies by its own "1×-feels-right" anchor so the
+  // same dropdown setting renders both views at a comfortable density.
+  // GP wants fewer measures per row at the default — its anchor is above
+  // 1.0 to push MEASURES_PER_ROW down and make each measure roomier.
+  const GP_ZOOM_ANCHOR = 1.5;
+  const scale = clampScale(viewScale) * GP_ZOOM_ANCHOR;
+  const hasLyrics = vocals.length > 0;
 
   // Vertical sizing scales mildly with zoom (sqrt curve). Horizontal
   // density (MEASURES_PER_ROW) is the bigger lever: 2× zoom = half the
   // measures per row, so each measure gets twice the horizontal space.
   const vScale = Math.sqrt(scale);
   const TOP_BAR_H = 28;
-  const ROW_H = Math.round(108 * vScale);
+  // Reserve a little extra vertical space per row when lyrics are present
+  // so the karaoke line can sit between the chord names and the staff
+  // without crowding either.
+  const LYRICS_EXTRA = hasLyrics ? Math.round(14 * vScale) : 0;
+  const ROW_H = Math.round(108 * vScale) + LYRICS_EXTRA;
   const STRING_GAP = Math.max(10, Math.round(14 * vScale));
   const SIDE_INNER_PAD = 32;
   const SIDE_INNER_PAD_RIGHT = 16;
-  const TAB_TOP_OFFSET = Math.round(36 * vScale);
+  const TAB_TOP_OFFSET = Math.round(36 * vScale) + LYRICS_EXTRA;
   const CHORD_NAME_OFFSET = Math.round(18 * vScale);
   const MEASURE_NUMBER_OFFSET = 8;
   const MEASURES_PER_ROW = Math.max(1, Math.round(4 / scale));
@@ -188,7 +203,7 @@ export function CanvasGuitarProView({
         const rowY = TOP_BAR_H + scrollOffset + i * ROW_H;
         if (rowY > height) break;
         if (rowY + ROW_H < firstVisibleY) continue;
-        drawRow(rows[i], rowY, i === currentRowIndex);
+        drawRow(rows[i], rowY, i === currentRowIndex, t);
       }
 
       // Mask anything that bled into the top bar area.
@@ -246,7 +261,7 @@ export function CanvasGuitarProView({
       );
     }
 
-    function drawRow(row: Row, rowY: number, isCurrent: boolean) {
+    function drawRow(row: Row, rowY: number, isCurrent: boolean, t: number) {
       const tabTopY = rowY + TAB_TOP_OFFSET;
       const tabBottomY = tabTopY + (stringCount - 1) * STRING_GAP;
       const chordNameY = rowY + CHORD_NAME_OFFSET + 4;
@@ -332,6 +347,37 @@ export function CanvasGuitarProView({
         ctx.textBaseline = "alphabetic";
         ctx.fillText(tpl.name, x, chordNameY);
         lastChordRight = x + labelW / 2;
+      }
+
+      // --- Lyrics (karaoke-style) just above the staff -------------------
+      // Same state machine as EOF: dim grey upcoming, white active, medium
+      // grey passed. The trailing "+" Rocksmith join marker is stripped.
+      if (hasLyrics) {
+        const lyricsY = tabTopY - 6;
+        ctx.font = `600 ${sf(11)}px ${HIGHWAY_FONT}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        for (let i = 0; i < vocals.length; i++) {
+          const v = vocals[i];
+          if (v.time < row.startTime) continue;
+          if (v.time >= row.endTime) break;
+          const text = v.lyric.endsWith("+") ? v.lyric.slice(0, -1) : v.lyric;
+          if (!text) continue;
+          const x = xForTime(v.time);
+          const isActive = t >= v.time && t < v.time + Math.max(v.length, 0.05);
+          const isPassed = t >= v.time + v.length;
+          if (isActive) {
+            ctx.save();
+            ctx.shadowColor = "rgba(255, 255, 255, 0.45)";
+            ctx.shadowBlur = 6;
+            ctx.fillStyle = "#fff";
+            ctx.fillText(text, x, lyricsY);
+            ctx.restore();
+          } else {
+            ctx.fillStyle = isPassed ? "#7a7a82" : "#4a4a52";
+            ctx.fillText(text, x, lyricsY);
+          }
+        }
       }
 
       // --- Notes ---
@@ -457,7 +503,7 @@ export function CanvasGuitarProView({
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
   }, [
-    notes, beats, sections, chords, rows,
+    notes, vocals, hasLyrics, beats, sections, chords, rows,
     width, height, tuning, audioRef,
     stringCount, scale, vScale, stringFlip,
     ROW_H, STRING_GAP, TAB_TOP_OFFSET, CHORD_NAME_OFFSET,

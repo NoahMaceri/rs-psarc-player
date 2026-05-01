@@ -147,6 +147,29 @@ psarc-player/
   DLLs for decoding Wwise `.wem` to standard WAV, played by the
   browser's built-in `<audio>` element.
 
+## Building & packaging
+
+Prerequisites: Node.js 20+, Rust (stable), and the Tauri 2 prerequisites
+for your platform (see [tauri.app](https://tauri.app/start/prerequisites/)).
+Run `npm install` once at the project root, then `cd psarc-worker && npm
+install` to set up the worker's dependencies.
+
+| Script                       | What it does                                                  |
+|------------------------------|---------------------------------------------------------------|
+| `npm run dev`                | Start the Vite dev server                                     |
+| `npm run tauri dev`          | Run the desktop app in dev mode (hot reload, dev tools)       |
+| `npm run build`              | Type-check + build the frontend bundle (`dist/`)              |
+| `npm run build:app`          | Full release build → `src-tauri/target/release/bundle/`       |
+| `npm run build:app:debug`    | Same as `build:app` but with debug symbols (faster, larger)   |
+| `npm run build:portable`     | Build the executable only, no installer bundle                |
+| `npm run package`            | Alias for `build:app`                                         |
+
+`build:app` produces installers for the current platform. On Windows
+you'll find a `.msi` and a `.nsis` installer under
+`src-tauri/target/release/bundle/`. The bundle includes the vgmstream
+binaries and the Node worker (with its `node_modules/`) as Tauri
+resources, so end users only need a system Node.js install on `PATH`.
+
 ## Version history
 
 The project was built in roughly seven sittings:

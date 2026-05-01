@@ -87,10 +87,14 @@ export function fmtDuration(sec: number) {
 }
 
 // Cap viewScale to a sensible range so users can't accidentally enter
-// degenerate values from devtools / persisted state.
+// degenerate values from devtools / persisted state. The bounds need
+// to be loose enough that the dropdown's smallest (0.25×) and largest
+// (2×) options pass through unchanged — each view applies its own
+// per-view calibration on top, so the internal scale ends up at a
+// sensible per-view sweet spot (see eof.tsx / gp.tsx).
 export function clampScale(s: number): number {
   if (!isFinite(s) || s <= 0) return 1;
-  return Math.max(0.4, Math.min(3, s));
+  return Math.max(0.1, Math.min(4, s));
 }
 
 // Compact relative-time renderer ("just now" / "5m ago" / "3d ago" …) for

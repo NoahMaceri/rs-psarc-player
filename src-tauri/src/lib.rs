@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -71,18 +71,47 @@ struct LibraryEntry {
     error: Option<String>,
 }
 
-fn vendor_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+// Resource resolution. Two cases:
+//   - dev: `CARGO_MANIFEST_DIR` is baked in at compile time and points at
+//     the source layout on this machine; vendor/ and psarc-worker/ live
+//     next to it. Prefer that path because Tauri's `resource_dir()` can
+//     return surprising things in dev (especially with `bundle.resources`
+//     configured).
+//   - packaged build: `CARGO_MANIFEST_DIR` is a stale path that doesn't
+//     exist on the user's machine, so it fails the `.exists()` check and
+//     we fall back to the bundled resources next to the installed binary.
+fn vendor_dir(app: &tauri::AppHandle) -> PathBuf {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .map(|p| p.join("vendor"))
-        .unwrap_or_else(|| PathBuf::from("vendor"))
+        .unwrap_or_else(|| PathBuf::from("vendor"));
+    if source.exists() {
+        return source;
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join("vendor");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    source
 }
 
-fn worker_script(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn worker_script(app: &tauri::AppHandle, name: &str) -> PathBuf {
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .map(|p| p.join("psarc-worker").join(name))
-        .unwrap_or_else(|| PathBuf::from(format!("psarc-worker/{}", name)))
+        .unwrap_or_else(|| PathBuf::from(format!("psarc-worker/{}", name)));
+    if source.exists() {
+        return source;
+    }
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join("psarc-worker").join(name);
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    source
 }
 
 fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -183,20 +212,38 @@ fn scan_pass(
     folder: &str,
     cache: &str,
 ) -> Result<ScanOutcome, String> {
-    // stderr is dropped — the worker's chatty `[scan] ...` lines clutter the
-    // dev terminal during normal operation. Crash diagnosis can re-enable
-    // Stdio::inherit() temporarily if needed.
+    // stderr is captured into a tail buffer so we can surface it when the
+    // worker exits non-zero. The worker is chatty ([scan] ...), so we keep
+    // only the last ~64 lines — that's plenty for diagnosing a crash but
+    // doesn't hold an unbounded amount of memory across long scans.
     let mut child = Command::new("node")
         .arg(script)
         .arg(folder)
         .arg(cache)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to spawn node: {}", e))?;
 
     let stdout = child.stdout.take().ok_or("could not capture stdout")?;
+    let stderr = child.stderr.take().ok_or("could not capture stderr")?;
     let child = Arc::new(Mutex::new(child));
+
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_thread = {
+        let stderr_tail = Arc::clone(&stderr_tail);
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let mut buf = stderr_tail.lock().unwrap();
+                if buf.len() >= 64 {
+                    buf.pop_front();
+                }
+                buf.push_back(line);
+            }
+        })
+    };
 
     let last_seen = Arc::new(Mutex::new(Instant::now()));
     let current_file: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -274,6 +321,13 @@ fn scan_pass(
         .wait()
         .map_err(|e| format!("worker wait: {}", e))?;
 
+    // Drain stderr now that the child is gone, then snapshot the tail.
+    let _ = stderr_thread.join();
+    let stderr_text = {
+        let buf = stderr_tail.lock().unwrap();
+        buf.iter().cloned().collect::<Vec<_>>().join("\n")
+    };
+
     let stall_path = watchdog_killed.lock().unwrap().clone();
     // The worker may also have died on its own (uncaught exception, OOM,
     // native crash) WHILE working on a file. Capture that file too — to
@@ -294,9 +348,10 @@ fn scan_pass(
             // pathological about that specific PSARC. Mark it as errored
             // and let the caller restart.
             eprintln!(
-                "scan worker exited {:?} while processing {} — marking and retrying",
+                "scan worker exited {:?} while processing {} — marking and retrying\n--- stderr ---\n{}",
                 status.code(),
-                p
+                p,
+                stderr_text
             );
             let _ = app.emit(
                 "library://scan-progress",
@@ -304,8 +359,25 @@ fn scan_pass(
             );
             return Ok(ScanOutcome::Stalled(Some(p)));
         }
-        // No file in flight — propagate as a genuine error.
-        return Err(format!("scan worker exited {:?}", status.code()));
+        // No file in flight — propagate as a genuine error. Surface both
+        // the structured error JSON the worker may have written to stdout
+        // and the last lines of stderr so the user can see what actually
+        // went wrong instead of just the exit code.
+        let json_err = final_value
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let mut msg = format!("scan worker exited with code {:?}", status.code());
+        if let Some(e) = json_err {
+            msg.push_str("\n--- worker error ---\n");
+            msg.push_str(&e);
+        }
+        if !stderr_text.trim().is_empty() {
+            msg.push_str("\n--- stderr (last 64 lines) ---\n");
+            msg.push_str(&stderr_text);
+        }
+        return Err(msg);
     }
 
     let val = final_value.ok_or("scan worker produced no result line")?;
@@ -322,7 +394,7 @@ fn scan_pass(
 
 #[tauri::command]
 async fn scan_library(app: tauri::AppHandle, folder: String) -> Result<Vec<LibraryEntry>, String> {
-    let script = worker_script("scan.js");
+    let script = worker_script(&app, "scan.js");
     if !script.exists() {
         return Err(format!("scan worker not found at {}", script.display()));
     }
@@ -421,7 +493,7 @@ async fn scan_library(app: tauri::AppHandle, folder: String) -> Result<Vec<Libra
 
 #[tauri::command]
 async fn extract_psarc(app: tauri::AppHandle, psarc_path: String) -> Result<ExtractResult, String> {
-    let script = worker_script("extract.js");
+    let script = worker_script(&app, "extract.js");
     if !script.exists() {
         return Err(format!("worker script not found at {}", script.display()));
     }
@@ -502,8 +574,8 @@ fn run_tool(name: &str, exe: &Path, args: &[&str], log: &mut String) -> Result<(
 }
 
 #[tauri::command]
-async fn decode_audio(wem_path: String) -> Result<DecodeResult, String> {
-    let vendor = vendor_dir();
+async fn decode_audio(app: tauri::AppHandle, wem_path: String) -> Result<DecodeResult, String> {
+    let vendor = vendor_dir(&app);
     let vgmstream = vendor.join("vgmstream-cli.exe");
 
     if !vgmstream.exists() {
