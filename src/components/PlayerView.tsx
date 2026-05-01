@@ -8,11 +8,10 @@
 import { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type {
-  ChordTemplate,
   ExtractResult,
+  HighwayLayer,
   LibraryEntry,
   ParsedBeat,
-  ParsedNote,
   ParsedSection,
   Sng,
   ViewMode,
@@ -27,7 +26,9 @@ export function PlayerView(props: {
   busy: string | null;
   audioUrl: string | null;
   sng: Sng | undefined;
-  notes: ParsedNote[];
+  /** Highway layers: index 0 is the primary (selected) arrangement;
+   *  indices 1..N are extras the user has toggled on (EOF mode only). */
+  layers: HighwayLayer[];
   beats: ParsedBeat[];
   sections: ParsedSection[];
   currentTime: number;
@@ -37,6 +38,9 @@ export function PlayerView(props: {
   currentSection: ParsedSection | null;
   selectedSngIdx: number;
   setSelectedSngIdx: (i: number) => void;
+  /** Indices of SNGs to overlay on top of the primary (EOF only). */
+  extraSngIndices: number[];
+  setExtraSngIndices: (xs: number[]) => void;
   maxLevel: number | null;
   setMaxLevel: (n: number | null) => void;
   speed: number;
@@ -57,9 +61,11 @@ export function PlayerView(props: {
   onEnded: () => void;
 }) {
   const {
-    entry, result, busy, audioUrl, sng, notes, beats, sections,
+    entry, result, busy, audioUrl, sng, layers, beats, sections,
     currentTime, duration, playing, lookAhead, currentSection,
-    selectedSngIdx, setSelectedSngIdx, maxLevel, setMaxLevel,
+    selectedSngIdx, setSelectedSngIdx,
+    extraSngIndices, setExtraSngIndices,
+    maxLevel, setMaxLevel,
     speed, setSpeed, viewMode, setViewMode, viewScale, setViewScale,
     stringFlip, setStringFlip,
     onBack, onTogglePlay, onSeek, audioRef,
@@ -175,6 +181,54 @@ export function PlayerView(props: {
             </button>
           </div>
 
+          {viewMode === "eof" && result && (() => {
+            // Eligible extras: any non-primary SNG that successfully parsed
+            // and actually carries notes. Vocals/showlights have empty note
+            // arrays, so they're filtered out automatically.
+            const extras = result.parsed.sngs
+              .map((s, i) => ({ s, i }))
+              .filter(
+                ({ s, i }) =>
+                  i !== selectedSngIdx &&
+                  !s.error &&
+                  s.info &&
+                  s.info.notes.length > 0,
+              );
+            if (extras.length === 0) return null;
+            const toggle = (idx: number) => {
+              if (extraSngIndices.includes(idx)) {
+                setExtraSngIndices(extraSngIndices.filter((x) => x !== idx));
+              } else {
+                setExtraSngIndices([...extraSngIndices, idx]);
+              }
+            };
+            return (
+              <div className="extra-arrangement-row">
+                <label>+ Layer:</label>
+                {extras.map(({ s, i }) => {
+                  const active = extraSngIndices.includes(i);
+                  const label =
+                    s.displayName || s.path.split("/").pop() || `Arr ${i + 1}`;
+                  return (
+                    <button
+                      key={s.path}
+                      type="button"
+                      className={`extra-arr-pill ${active ? "active" : ""}`}
+                      onClick={() => toggle(i)}
+                      title={
+                        active
+                          ? `Remove ${label} from highway`
+                          : `Show ${label} alongside the primary arrangement`
+                      }
+                    >
+                      {active ? "●" : "○"} {label}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
+
           {audioUrl ? (
             <audio
               ref={audioRef}
@@ -252,17 +306,15 @@ export function PlayerView(props: {
             </div>
           )}
 
-          {sng?.info && (
+          {sng?.info && layers.length > 0 && (
             <ResponsiveNoteHighway
               viewMode={viewMode}
               viewScale={viewScale}
               stringFlip={stringFlip}
-              notes={notes}
+              layers={layers}
               beats={beats}
               sections={sections}
               lookAhead={lookAhead}
-              chords={sng.info.chordTemplates}
-              tuning={sng.info.tuning}
               audioRef={audioRef}
               onSeek={onSeek}
             />
@@ -275,20 +327,21 @@ export function PlayerView(props: {
 
 /**
  * Wrapper that observes the container size (via ResizeObserver) and
- * dispatches to the appropriate view component. Sections and `height`
- * are only relevant to the GP view, so they're stripped from the EOF
- * spread.
+ * dispatches to the appropriate view component.
+ *
+ * The EOF view consumes the full `layers` array (multi-arrangement). The
+ * GP view is single-arrangement only — paginated tab notation doesn't
+ * compose well with two simultaneous parts — so we feed it just the
+ * primary layer (layers[0]).
  */
 function ResponsiveNoteHighway(props: {
   viewMode: ViewMode;
   viewScale: number;
   stringFlip: boolean;
-  notes: ParsedNote[];
+  layers: HighwayLayer[];
   beats: ParsedBeat[];
   sections: ParsedSection[];
   lookAhead: number;
-  chords: ChordTemplate[];
-  tuning: number[] | undefined;
   audioRef: React.MutableRefObject<HTMLAudioElement | null>;
   onSeek: (t: number) => void;
 }) {
@@ -311,18 +364,42 @@ function ResponsiveNoteHighway(props: {
     return () => ro.disconnect();
   }, []);
 
-  const { viewMode, sections, ...rest } = props;
+  const {
+    viewMode, viewScale, stringFlip, layers, beats, sections, lookAhead,
+    audioRef, onSeek,
+  } = props;
+  const primary = layers[0];
   return (
     <div className="highway-container" ref={containerRef}>
       {viewMode === "gp" ? (
-        <CanvasGuitarProView
+        primary ? (
+          <CanvasGuitarProView
+            width={size.width}
+            height={size.height}
+            viewScale={viewScale}
+            stringFlip={stringFlip}
+            notes={primary.notes}
+            beats={beats}
+            sections={sections}
+            lookAhead={lookAhead}
+            chords={primary.chords}
+            tuning={primary.tuning}
+            audioRef={audioRef}
+            onSeek={onSeek}
+          />
+        ) : null
+      ) : (
+        <CanvasNoteHighway
           width={size.width}
           height={size.height}
-          sections={sections}
-          {...rest}
+          viewScale={viewScale}
+          stringFlip={stringFlip}
+          layers={layers}
+          beats={beats}
+          lookAhead={lookAhead}
+          audioRef={audioRef}
+          onSeek={onSeek}
         />
-      ) : (
-        <CanvasNoteHighway width={size.width} {...rest} />
       )}
     </div>
   );

@@ -148,6 +148,18 @@ export type LibraryEntry = {
 
 export type Playlist = { name: string; keys: string[] };
 
+/**
+ * One arrangement worth of data destined for the EOF highway. The view
+ * stacks layers vertically — primary on top, extras below — each with
+ * its own string count, tuning, colors, and chord templates.
+ */
+export type HighwayLayer = {
+  label: string;
+  notes: ParsedNote[];
+  tuning: number[] | undefined;
+  chords: ChordTemplate[];
+};
+
 export type Settings = {
   psarcFolder: string | null;
   lastPlayed: Record<string, number>;

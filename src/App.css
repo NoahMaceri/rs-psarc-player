@@ -460,6 +460,43 @@ input[type="text"]:focus, select:focus {
   color: #fff;
 }
 
+/* Extra-arrangement layer toggle (EOF only). Pills sit below the
+   arrangement selector and let the user overlay e.g. bass on top of
+   the primary guitar arrangement. */
+.extra-arrangement-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.extra-arrangement-row label {
+  color: #888;
+}
+
+.extra-arr-pill {
+  background: #1a1a1d;
+  border: 1px solid #2a2a30;
+  color: #aaa;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.extra-arr-pill:hover:not(.active) {
+  background: #232328;
+  color: #ddd;
+}
+
+.extra-arr-pill.active {
+  background: #1f3a52;
+  border-color: #4a90e2;
+  color: #fff;
+}
+
 /* ---- Library: sort + favorites + playlists ---- */
 .library-sort {
   font-size: 12px;

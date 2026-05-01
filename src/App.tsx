@@ -25,7 +25,9 @@ import { DEFAULT_SETTINGS, normalizeSettings } from "./settings";
 import type {
   DecodeResult,
   ExtractResult,
+  HighwayLayer,
   LibraryEntry,
+  ParsedNote,
   Settings,
   ViewMode,
 } from "./types";
@@ -58,6 +60,11 @@ function App() {
   const [result, setResult] = useState<ExtractResult | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [selectedSngIdx, setSelectedSngIdx] = useState(0);
+  // Indices of additional arrangements to overlay on the EOF highway.
+  // Lets the user see, e.g., guitar + bass simultaneously. Cleared when
+  // the song or primary arrangement changes (the indices would no longer
+  // be meaningful — different SNG list, or extra == primary).
+  const [extraSngIndices, setExtraSngIndices] = useState<number[]>([]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   // Captures the library's scroll position when the user opens a song so we
   // can drop them back at the same spot when they hit "← Library". Saved on
@@ -319,6 +326,47 @@ function App() {
     setMaxLevel(null);
   }, [selectedSngIdx, result]);
 
+  // Drop the selected extras whenever the primary arrangement (or song)
+  // changes. Indices would otherwise dangle — possibly pointing at the
+  // new primary or at a removed SNG.
+  useEffect(() => {
+    setExtraSngIndices([]);
+  }, [selectedSngIdx, result]);
+
+  // Build the layers passed to the EOF highway. Layer 0 is the primary
+  // (already level-filtered as `allNotes`); subsequent layers are extras
+  // re-filtered by the same DD slider against their own max difficulty.
+  const layers = useMemo<HighwayLayer[]>(() => {
+    if (!sng?.info) return [];
+    const filterByLevel = (notes: ParsedNote[], localMax: number) => {
+      if (maxLevel == null || maxLevel >= localMax) return notes;
+      return notes.filter((n) => n.level <= maxLevel);
+    };
+    const out: HighwayLayer[] = [
+      {
+        label: sng.displayName ?? "Primary",
+        notes: allNotes,
+        tuning: sng.info.tuning,
+        chords: sng.info.chordTemplates,
+      },
+    ];
+    if (result) {
+      for (const i of extraSngIndices) {
+        if (i === selectedSngIdx) continue; // never double-show the primary
+        const s = result.parsed.sngs[i];
+        if (!s?.info || s.error) continue;
+        if (s.info.notes.length === 0) continue;
+        out.push({
+          label: s.displayName ?? `Arrangement ${i + 1}`,
+          notes: filterByLevel(s.info.notes, s.info.maxDifficulty),
+          tuning: s.info.tuning,
+          chords: s.info.chordTemplates,
+        });
+      }
+    }
+    return out;
+  }, [sng, allNotes, result, extraSngIndices, maxLevel]);
+
   function togglePlay() {
     const a = audioRef.current;
     if (!a) return;
@@ -420,7 +468,7 @@ function App() {
         busy={busy}
         audioUrl={audioUrl}
         sng={sng}
-        notes={allNotes}
+        layers={layers}
         beats={allBeats}
         sections={allSections}
         currentTime={currentTime}
@@ -430,6 +478,8 @@ function App() {
         currentSection={currentSection}
         selectedSngIdx={selectedSngIdx}
         setSelectedSngIdx={setSelectedSngIdx}
+        extraSngIndices={extraSngIndices}
+        setExtraSngIndices={setExtraSngIndices}
         maxLevel={maxLevel}
         setMaxLevel={setMaxLevel}
         speed={speed}

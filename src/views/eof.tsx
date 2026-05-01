@@ -18,6 +18,7 @@ import {
 } from "../constants";
 import type {
   ChordTemplate,
+  HighwayLayer,
   ParsedBeat,
   ParsedNote,
 } from "../types";
@@ -435,25 +436,29 @@ function drawChordDiagram(
  * Canvas-based note highway. Draws the entire visible window each frame to
  * a hardware-accelerated 2D canvas. Notes outside the time window are
  * skipped (off-screen culling).
+ *
+ * Multi-layer support: each `HighwayLayer` (e.g. lead guitar, bass) gets
+ * its own vertical band stacked top-to-bottom. The chord-diagram band and
+ * legend are shared. Beat lines span all bands. Each layer carries its
+ * own tuning/string-count, so a 6-string guitar and 4-string bass can sit
+ * comfortably in the same highway.
  */
 export function CanvasNoteHighway({
-  notes,
+  layers,
   beats,
   lookAhead,
-  chords,
   width,
-  tuning,
+  height: heightProp,
   viewScale,
   stringFlip,
   audioRef,
   onSeek,
 }: {
-  notes: ParsedNote[];
+  layers: HighwayLayer[];
   beats: ParsedBeat[];
   lookAhead: number;
-  chords: ChordTemplate[];
   width: number;
-  tuning: number[] | undefined;
+  height: number;
   viewScale: number;
   stringFlip: boolean;
   audioRef: React.MutableRefObject<HTMLAudioElement | null>;
@@ -462,22 +467,51 @@ export function CanvasNoteHighway({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const scale = clampScale(viewScale);
-  const height = 400;
+  // For a single layer we keep the historical 400px height (with a gutter
+  // when the container is taller) so single-arrangement playback feels the
+  // same as before. Multi-layer claims the full available container height.
+  const N = Math.max(1, layers.length);
+  const height = N === 1 ? Math.min(heightProp, 400) : Math.max(360, heightProp);
   const playheadX = Math.max(80, Math.min(Math.floor(width / 4), width - 120));
   const xRangeEnd = width - 30;
-  const stringTop = 80;
-  const legendBottom = 26;
-  const stringCount = stringCountForTuning(tuning);
-  const stringGap = (height - stringTop - legendBottom) / (stringCount + 1);
+  const TOP_RESERVE = 80;     // chord diagrams + measure numbers
+  const BOTTOM_RESERVE = 26;  // legend
+  const LAYER_GAP = N > 1 ? 18 : 0;
   // Bigger scale = smaller effective lookahead = more pixels per second of
   // music = notes spread further apart visually (zoomed in).
   const effectiveLookAhead = lookAhead / scale;
   const pxPerSec = (xRangeEnd - playheadX) / effectiveLookAhead;
-  const stringAreaTop = stringTop + stringGap;
-  const stringAreaBottom = stringTop + stringCount * stringGap;
   // How much *time* fits in the passed-notes strip, used for the time-window
   // cull (notes earlier than t-leftWindow can never be on-screen).
   const leftWindow = playheadX / pxPerSec;
+
+  // Per-layer geometry. Splits the available vertical space evenly between
+  // bands; each band gets its own string-count-aware spacing.
+  const usable = Math.max(120, height - TOP_RESERVE - BOTTOM_RESERVE - (N - 1) * LAYER_GAP);
+  const bandHeight = usable / N;
+  const layout = layers.map((layer, idx) => {
+    const stringCount = stringCountForTuning(layer.tuning);
+    const bandTop = TOP_RESERVE + idx * (bandHeight + LAYER_GAP);
+    const stringGap = bandHeight / (stringCount + 1);
+    const stringAreaTop = bandTop + stringGap;
+    const stringAreaBottom = bandTop + stringCount * stringGap;
+    const yForString = (s: number) => {
+      // Default (stringFlip=false): low E (s=0) at the bottom of this band.
+      // Flipped: low E at the top.
+      const i = stringFlip ? s : stringCount - 1 - s;
+      return bandTop + (i + 1) * stringGap;
+    };
+    return {
+      layer, stringCount, bandTop, stringGap,
+      stringAreaTop, stringAreaBottom, yForString,
+    };
+  });
+  // Beat lines and the playhead span every band, so we anchor them to the
+  // first band's top and last band's bottom (with a little padding).
+  const overallTop = layout.length ? layout[0].stringAreaTop - 4 : TOP_RESERVE;
+  const overallBottom = layout.length
+    ? layout[layout.length - 1].stringAreaBottom + 4
+    : height - BOTTOM_RESERVE;
 
   // Stable ref for click-to-seek — avoids re-binding the click handler on
   // each width change.
@@ -485,13 +519,6 @@ export function CanvasNoteHighway({
   pxPerSecRef.current = pxPerSec;
   const playheadXRef = useRef(playheadX);
   playheadXRef.current = playheadX;
-
-  function yForString(s: number) {
-    // Default (stringFlip=false): low E (s=0) at the bottom of the stack.
-    // Flipped: low E at the top.
-    const idx = stringFlip ? s : stringCount - 1 - s;
-    return stringTop + (idx + 1) * stringGap;
-  }
 
   // Drawing loop: full setup + rAF, restarted whenever data or layout
   // changes. Setup is cheap (canvas resize + transform).
@@ -520,27 +547,32 @@ export function CanvasNoteHighway({
       const xForTime = (time: number) =>
         Math.round(playheadX + (time - t) * pxPerSec);
 
-      // ----- Chord diagram band (greedy non-overlap, visible window) -----
-      const diagramWidth = 50;
-      const diagramHeight = 56;
-      let lastRight = -Infinity;
-      for (let i = 0; i < notes.length; i++) {
-        const n = notes[i];
-        if (n.time > tMax) break;
-        if (n.time < tMin || n.chordId < 0) continue;
-        const tpl = chords[n.chordId];
-        if (!tpl) continue;
-        const cx = xForTime(n.time);
-        const left = cx - diagramWidth / 2;
-        if (left < lastRight + 6) continue;
-        ctx.save();
-        ctx.globalAlpha = highlightForX(cx, cx, playheadX).alpha;
-        drawChordDiagram(ctx, left, 6, diagramWidth, diagramHeight, tpl, stringCount);
-        ctx.restore();
-        lastRight = left + diagramWidth;
+      // ----- Chord diagram band (primary layer only, greedy non-overlap) ---
+      if (layout.length > 0) {
+        const primary = layout[0];
+        const diagramWidth = 50;
+        const diagramHeight = 56;
+        let lastRight = -Infinity;
+        const pNotes = primary.layer.notes;
+        const pChords = primary.layer.chords;
+        for (let i = 0; i < pNotes.length; i++) {
+          const n = pNotes[i];
+          if (n.time > tMax) break;
+          if (n.time < tMin || n.chordId < 0) continue;
+          const tpl = pChords[n.chordId];
+          if (!tpl) continue;
+          const cx = xForTime(n.time);
+          const left = cx - diagramWidth / 2;
+          if (left < lastRight + 6) continue;
+          ctx.save();
+          ctx.globalAlpha = highlightForX(cx, cx, playheadX).alpha;
+          drawChordDiagram(ctx, left, 6, diagramWidth, diagramHeight, tpl, primary.stringCount);
+          ctx.restore();
+          lastRight = left + diagramWidth;
+        }
       }
 
-      // ----- Beat lines + measure numbers (state-aware alpha) -----
+      // ----- Beat lines + measure numbers (span all layers) ---------------
       for (let i = 0; i < beats.length; i++) {
         const b = beats[i];
         if (b.time > tMax) break;
@@ -553,8 +585,8 @@ export function CanvasNoteHighway({
         ctx.lineWidth = isDownbeat ? 1.4 : 1;
         if (!isDownbeat) ctx.setLineDash([2, 3]);
         ctx.beginPath();
-        ctx.moveTo(x, stringAreaTop - 4);
-        ctx.lineTo(x, stringAreaBottom + 4);
+        ctx.moveTo(x, overallTop);
+        ctx.lineTo(x, overallBottom);
         ctx.stroke();
         ctx.setLineDash([]);
         if (isDownbeat) {
@@ -562,76 +594,93 @@ export function CanvasNoteHighway({
           ctx.fillStyle = "#777";
           ctx.textAlign = "left";
           ctx.textBaseline = "alphabetic";
-          ctx.fillText(`${b.measure + 1}`, x + 3, stringAreaTop - 8);
+          ctx.fillText(`${b.measure + 1}`, x + 3, overallTop - 4);
         }
         ctx.restore();
       }
 
-      // ----- Notes (chord-expanded). Four-state highlighting -----
-      for (let i = 0; i < notes.length; i++) {
-        const n = notes[i];
-        if (n.time > tMax) break;
-        if (n.time + n.sustain < tMin) continue;
-        const x = xForTime(n.time);
-        const xEnd = xForTime(n.time + n.sustain);
-        const tpl = n.chordId >= 0 ? chords[n.chordId] : undefined;
-        const hl = highlightForX(x, xEnd, playheadX);
+      // ----- Per-layer rendering: notes + string lines + labels -----------
+      for (let li = 0; li < layout.length; li++) {
+        const L = layout[li];
+        const lNotes = L.layer.notes;
+        const lChords = L.layer.chords;
+        const lTuning = L.layer.tuning;
 
-        ctx.save();
-        ctx.globalAlpha = hl.alpha;
+        for (let i = 0; i < lNotes.length; i++) {
+          const n = lNotes[i];
+          if (n.time > tMax) break;
+          if (n.time + n.sustain < tMin) continue;
+          const x = xForTime(n.time);
+          const xEnd = xForTime(n.time + n.sustain);
+          const tpl = n.chordId >= 0 ? lChords[n.chordId] : undefined;
+          const hl = highlightForX(x, xEnd, playheadX);
 
-        if (!tpl) {
-          drawNote(ctx, n, x, xEnd, yForString(n.string), false, null, null, hl.state, pxPerSec);
-        } else {
-          const stringsInChord: number[] = [];
-          for (let s = 0; s < 6; s++) if (tpl.frets[s] >= 0) stringsInChord.push(s);
-          if (stringsInChord.length === 0) {
-            drawNote(
-              ctx, n, x, xEnd, yForString(n.string),
-              true, tpl.name || null, null, hl.state, pxPerSec,
-            );
+          ctx.save();
+          ctx.globalAlpha = hl.alpha;
+
+          if (!tpl) {
+            drawNote(ctx, n, x, xEnd, L.yForString(n.string), false, null, null, hl.state, pxPerSec);
           } else {
-            const topString = Math.max(...stringsInChord);
-            for (const s of stringsInChord) {
-              const label = s === topString ? tpl.name || "" : null;
+            const stringsInChord: number[] = [];
+            for (let s = 0; s < 6; s++) if (tpl.frets[s] >= 0) stringsInChord.push(s);
+            if (stringsInChord.length === 0) {
               drawNote(
-                ctx, n, x, xEnd, yForString(s),
-                true, label, { string: s, fret: tpl.frets[s] }, hl.state, pxPerSec,
+                ctx, n, x, xEnd, L.yForString(n.string),
+                true, tpl.name || null, null, hl.state, pxPerSec,
               );
+            } else {
+              const topString = Math.max(...stringsInChord);
+              for (const s of stringsInChord) {
+                const label = s === topString ? tpl.name || "" : null;
+                drawNote(
+                  ctx, n, x, xEnd, L.yForString(s),
+                  true, label, { string: s, fret: tpl.frets[s] }, hl.state, pxPerSec,
+                );
+              }
             }
           }
+          ctx.restore();
         }
 
-        ctx.restore();
+        // String lines (always full brightness)
+        ctx.lineWidth = 1;
+        ctx.setLineDash([]);
+        for (let i = 0; i < L.stringCount; i++) {
+          const sy = L.yForString(i);
+          ctx.strokeStyle = STRING_COLORS[i] + "4d";
+          ctx.beginPath();
+          ctx.moveTo(0, sy);
+          ctx.lineTo(width, sy);
+          ctx.stroke();
+        }
+
+        // String labels
+        ctx.font = `bold 12px ${HIGHWAY_FONT}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        for (let i = 0; i < L.stringCount; i++) {
+          ctx.fillStyle = STRING_COLORS[i];
+          ctx.fillText(noteForString(i, lTuning), 8, L.yForString(i) + 4);
+        }
+
+        // Per-band label (only when stacking multiple layers — saves ink)
+        if (layout.length > 1) {
+          ctx.save();
+          ctx.font = `700 10px ${HIGHWAY_FONT}`;
+          ctx.fillStyle = "#7a7a85";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.fillText(L.layer.label.toUpperCase(), 8, L.bandTop + 12);
+          ctx.restore();
+        }
       }
 
-      // ----- String lines (always full brightness) -----
-      ctx.lineWidth = 1;
-      ctx.setLineDash([]);
-      for (let i = 0; i < stringCount; i++) {
-        const sy = yForString(i);
-        ctx.strokeStyle = STRING_COLORS[i] + "4d";
-        ctx.beginPath();
-        ctx.moveTo(0, sy);
-        ctx.lineTo(width, sy);
-        ctx.stroke();
-      }
-
-      // ----- String labels -----
-      ctx.font = `bold 12px ${HIGHWAY_FONT}`;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "alphabetic";
-      for (let i = 0; i < stringCount; i++) {
-        ctx.fillStyle = STRING_COLORS[i];
-        ctx.fillText(noteForString(i, tuning), 8, yForString(i) + 4);
-      }
-
-      // ----- Playhead -----
+      // ----- Playhead — spans every band ---------------------------------
       ctx.strokeStyle = "rgba(255,255,255,0.85)";
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(playheadX, stringAreaTop - 12);
-      ctx.lineTo(playheadX, stringAreaBottom + 12);
+      ctx.moveTo(playheadX, overallTop - 8);
+      ctx.lineTo(playheadX, overallBottom + 8);
       ctx.stroke();
 
       // ----- Legend -----
@@ -656,13 +705,14 @@ export function CanvasNoteHighway({
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-    // yForString closes over stringCount + stringGap; both already in deps.
+    // The draw closure reads `layout` (rebuilt every render). Listing the
+    // primitives that drive it is enough — and avoids depending on the
+    // memoization of `layout` itself.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    notes, beats, chords, width, height, tuning,
-    lookAhead, effectiveLookAhead, audioRef,
-    playheadX, pxPerSec, stringCount, stringGap,
-    stringAreaTop, stringAreaBottom, leftWindow, stringFlip,
+    layers, beats, width, height, lookAhead, effectiveLookAhead, audioRef,
+    playheadX, pxPerSec, leftWindow, stringFlip, bandHeight,
+    overallTop, overallBottom,
   ]);
 
   function onClick(e: React.MouseEvent<HTMLCanvasElement>) {
